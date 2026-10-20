@@ -11,7 +11,5 @@ out/
 journal/
 *.sqlite
 .DS_Store
-data/*.duckdb
-data/*.sqlite
-data/sandbox/
+data/
 logs/
