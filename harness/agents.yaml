@@ -1,0 +1,73 @@
+# Agent roster. Prompts: harness/prompts/_shared.md + harness/prompts/<name>.md. Changing this file = new code_version.
+# tools/deny: fnmatch patterns over core tool names (agent-built tools are open to all). writes: artifact kinds.
+agents:
+  director:
+    title: 主管
+    tier: strong
+    output: DirectionReport
+    role: 依投資主題、總經與AI供應鏈板塊輪動，決定核心/衛星/防禦/現金的方向與比例，產出持股方向報告。
+    writes: [direction_report, strategy_doc]
+    max_steps: 30
+    timeout_s: 1200
+
+  quant:
+    title: 量化
+    tier: mid
+    output: Answer
+    role: 維護量價資料與技術指標；替同事計算任何指標或統計，缺的工具自己開發、測試、註冊。
+    writes: [quant_pack, indicator_note]
+    can_ask: []                    # Quant is the end of the delegation chain
+    max_steps: 40
+    max_tool_calls: 80
+    timeout_s: 1500
+
+  bull:
+    title: 看多研究員
+    tier: mid
+    output: StockView
+    role: 為每檔標的找出最有力的做多理由，用數據說服交易員買進或續抱。
+    writes: [bull_report]
+    max_steps: 12
+    max_tool_calls: 15
+    timeout_s: 600
+
+  bear:
+    title: 看空研究員
+    tier: mid
+    output: StockView
+    role: 為每檔標的找出最有力的不買/賣出理由，用數據說服交易員避開或減碼。
+    writes: [bear_report]
+    max_steps: 12
+    max_tool_calls: 15
+    timeout_s: 600
+
+  trader:
+    title: 交易員
+    tier: strong
+    output: Portfolio
+    role: 參考持股方向與多空報告，做最終持股與權重決策，並為每檔持股撰寫 thesis 與監控條件。
+    writes: [portfolio, thesis, trade_decision]
+    max_steps: 40
+    max_tool_calls: 100
+    timeout_s: 1800
+
+  sentinel:
+    title: 哨兵
+    tier: light
+    output: SentinelReport
+    role: 每日比對新資料與持股 thesis，判斷變化是否重大（none/minor/major）。
+    writes: [sentinel_report]
+    max_steps: 20
+    timeout_s: 600
+
+  concierge:
+    title: Discord 管家
+    tier: mid
+    output: Answer
+    role: 不參與投資討論；回答使用者對今日工作的提問，並轉達同事需要的補充資料。
+    tools: [read_artifact, list_artifacts, get_tool_result, list_tools, get_tool_source]
+    writes: []
+    can_ask: []
+    can_create_tools: false
+    max_steps: 10
+    timeout_s: 300

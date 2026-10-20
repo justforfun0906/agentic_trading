@@ -1,0 +1,17 @@
+.venv/
+.venv-linux/
+__pycache__/
+*.pyc
+.env
+secrets/
+research/inbox/
+research/store/
+evidence/
+out/
+journal/
+*.sqlite
+.DS_Store
+data/*.duckdb
+data/*.sqlite
+data/sandbox/
+logs/

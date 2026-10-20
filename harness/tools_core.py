@@ -1,0 +1,367 @@
+"""Core tools available to agents: communication, artifacts, data access, and tool development."""
+from __future__ import annotations
+
+import asyncio
+import json
+import pprint
+import re
+import shutil
+import subprocess
+from typing import Literal
+
+import pandas as pd
+from pydantic import BaseModel, Field
+
+from .config import ROOT, iso, path, settings, universe
+from .data import docs
+from .registry import CORE, ToolContext, ToolOutput, core_tool
+from .sandbox import check_code, run_job
+from .sdk import SDK
+
+
+def _sdk(ctx: ToolContext) -> SDK:
+    return SDK(str(path("market_db")), ctx.as_of, str(ROOT / settings()["paths"]["generated_tools"]),
+               str(path("segments")), str(path("universe")))
+
+
+def _df(df: pd.DataFrame, max_rows: int) -> dict:
+    out = df.tail(max_rows)
+    return {"n_rows": len(df), "shown": len(out), "columns": list(map(str, out.columns)),
+            "rows": json.loads(out.to_json(orient="values", date_format="iso", double_precision=6))}
+
+
+# ======================================= communication =================================================
+
+class AskAgentArgs(BaseModel):
+    agent: str = Field(description="Colleague to ask, e.g. 'quant'")
+    request: str = Field(description="What you need, precisely: data, timeframe, tickers, output format")
+    context: dict | None = Field(None, description="Optional structured context to pass along")
+
+
+@core_tool("ask_agent", "Ask a colleague agent to do something and wait for the answer. The colleague runs with "
+           "its own tools (e.g. Quant can build a missing indicator). Use for work outside your role.", AskAgentArgs)
+async def ask_agent(ctx: ToolContext, a: AskAgentArgs):
+    h = ctx.harness
+    if a.agent == ctx.agent.name:
+        raise ValueError("you cannot ask yourself")
+    if a.agent not in h.specs:
+        raise ValueError(f"unknown agent {a.agent!r}; colleagues: {sorted(h.specs)}")
+    if not any(re.fullmatch(p.replace("*", ".*"), a.agent) for p in ctx.agent.can_ask):
+        raise PermissionError(f"{ctx.agent.name} may not ask {a.agent}")
+    if ctx.depth + 1 > settings()["harness"]["max_delegation_depth"]:
+        raise RuntimeError("delegation depth limit reached; do the work yourself or finish")
+    res = await h.run_agent(a.agent, a.request, ctx.run_id, parent_id=ctx.agent_run_id, depth=ctx.depth + 1,
+                            context={**(a.context or {}), "requested_by": ctx.agent.name})
+    return {"agent": a.agent, "agent_run_id": res.agent_run_id, "status": res.status, "result": res.result}
+
+
+class PostMessageArgs(BaseModel):
+    to: str = Field(description="Agent name, or 'all'")
+    subject: str
+    body: str
+
+
+@core_tool("post_message", "Leave an asynchronous message for a colleague (read at the start of its next run). "
+           "Use ask_agent instead when you need the answer now.", PostMessageArgs)
+async def post_message(ctx: ToolContext, a: PostMessageArgs):
+    mid = ctx.harness.bb.post_message(ctx.run_id, ctx.agent.name, a.to, a.subject, a.body)
+    return {"message_id": mid}
+
+
+class NoArgs(BaseModel):
+    pass
+
+
+@core_tool("read_messages", "Read your unread messages from colleagues.", NoArgs)
+async def read_messages(ctx: ToolContext, a: NoArgs):
+    return ctx.harness.bb.inbox(ctx.agent.name)
+
+
+class HumanDataArgs(BaseModel):
+    what: str = Field(description="Exactly which data/report is needed (publisher, title, period)")
+    why: str = Field(description="What decision it informs")
+    tickers: list[str] = Field(default_factory=list)
+
+
+@core_tool("request_human_data", "Ask the human operator (via Discord) to obtain supporting DATA you cannot fetch, "
+           "e.g. a specific broker report. Humans only supply data, never opinions. Don't wait for it in this run.",
+           HumanDataArgs)
+async def request_human_data(ctx: ToolContext, a: HumanDataArgs):
+    rid = ctx.harness.bb.add_human_request(ctx.run_id, ctx.agent.name, a.what, a.why, a.tickers)
+    return {"request_id": rid, "status": "queued for the Discord concierge"}
+
+
+# ======================================= artifacts =====================================================
+
+class WriteArtifactArgs(BaseModel):
+    kind: str = Field(description="Artifact kind, e.g. 'note', 'bull_report'")
+    key: str = Field(description="Key within the kind, e.g. a ticker or 'market'")
+    content: dict
+
+
+@core_tool("write_artifact", "Store a versioned document on the shared blackboard for colleagues to read.",
+           WriteArtifactArgs)
+async def write_artifact(ctx: ToolContext, a: WriteArtifactArgs):
+    allowed = ctx.agent.writes
+    if "*" not in allowed and a.kind not in allowed and a.kind != "note":
+        raise PermissionError(f"{ctx.agent.name} may write kinds {allowed + ['note']}, not {a.kind!r}")
+    v = ctx.harness.bb.put_artifact(ctx.run_id, ctx.agent.name, a.kind, a.key, a.content)
+    return {"kind": a.kind, "key": a.key, "version": v}
+
+
+class ReadArtifactArgs(BaseModel):
+    kind: str
+    key: str
+    version: int | None = None
+
+
+@core_tool("read_artifact", "Read a document from the blackboard (latest version unless given), e.g. "
+           "kind='direction_report' key='current', kind='bear_report' key='2330', kind='thesis' key='2330'.",
+           ReadArtifactArgs)
+async def read_artifact(ctx: ToolContext, a: ReadArtifactArgs):
+    art = ctx.harness.bb.get_artifact(a.kind, a.key, a.version)
+    if art is None:
+        raise KeyError(f"no artifact {a.kind}/{a.key}")
+    return {k: art[k] for k in ("kind", "key", "version", "agent", "created_at", "content")}
+
+
+class ListArtifactsArgs(BaseModel):
+    kind: str | None = None
+    key_prefix: str | None = None
+    this_run_only: bool = False
+
+
+@core_tool("list_artifacts", "List documents on the blackboard (kind, key, latest version, author).",
+           ListArtifactsArgs)
+async def list_artifacts(ctx: ToolContext, a: ListArtifactsArgs):
+    return ctx.harness.bb.list_artifacts(a.kind, a.key_prefix, ctx.run_id if a.this_run_only else None)
+
+
+# ======================================= data ==========================================================
+
+class UniverseArgs(BaseModel):
+    segment: str | None = Field(None, description="Filter by segment, e.g. 'ai_servers_odm'")
+
+
+@core_tool("list_universe", "The 150 tradable stocks with name, market (twse/tpex) and draft segment.", UniverseArgs)
+async def list_universe(ctx: ToolContext, a: UniverseArgs):
+    rows = [u for u in universe() if not a.segment or u["segment"] == a.segment]
+    return {"n": len(rows), "stocks": rows}
+
+
+@core_tool("db_schema", "Tables and columns of the market DB, row counts, bar coverage per timeframe/source, "
+           "and data conventions. Call this first.", NoArgs)
+async def db_schema(ctx: ToolContext, a: NoArgs):
+    sdk = _sdk(ctx)
+    cols = sdk.query("SELECT table_name, column_name, data_type FROM information_schema.columns "
+                     "WHERE table_schema='main' ORDER BY table_name, ordinal_position")
+    tables = {t: [f"{r.column_name} {r.data_type}" for r in g.itertuples()] for t, g in cols.groupby("table_name")}
+    counts = {t: int(sdk.query(f'SELECT count(*) FROM "{t}"').iloc[0, 0]) for t in tables}
+    cov = sdk.query("SELECT tf, source, count(DISTINCT symbol) AS symbols, min(ts) AS first, max(ts) AS last, "
+                    "count(*) AS bars FROM bars WHERE avail_at <= ? GROUP BY tf, source ORDER BY tf, source",
+                    [sdk.as_of.to_pydatetime()])
+    return {"tables": tables, "row_counts": counts, "bar_coverage": _df(cov, 50),
+            "notes": ["Times are naive Taipei local time. `avail_at` = when a bar became knowable; filter "
+                      "`avail_at <= as_of` in raw SQL (get_bars/sdk.bars do it for you).",
+                      "1w bars are not stored: get_bars/sdk.bars group 1d into weeks (labelled by last trading day).",
+                      "Daily TW prices in the DB are raw; get_bars/sdk.bars back-adjust them for splits and stock "
+                      "dividends by default (table `splits`). Raw SQL on `bars` is NOT adjusted.",
+                      "TW daily: finmind history + official twse/tpex closes (authoritative). "
+                      "US/indices daily and TW 60m: yfinance. TAIEX/TPEX = TW indices; ^TWII also available."]}
+
+
+class BarsArgs(BaseModel):
+    symbol: str = Field(description="TW code like '2330', TW index 'TAIEX'/'TPEX', or a US ticker like 'NVDA', '^SOX'")
+    timeframe: Literal["60m", "1d", "1w"] = "1d"
+    start: str | None = None
+    end: str | None = None
+    last_n: int = Field(60, le=600)
+    adjusted: bool = Field(True, description="Split/stock-dividend adjusted (for indicators). False = traded prices")
+
+
+@core_tool("get_bars", "OHLCV bars for one symbol (never later than the run's as-of time).", BarsArgs)
+async def get_bars(ctx: ToolContext, a: BarsArgs):
+    df = _sdk(ctx).bars(a.symbol, a.timeframe, a.start, a.end, adjusted=a.adjusted).reset_index()
+    if df.empty:
+        raise LookupError(f"no {a.timeframe} bars for {a.symbol}")
+    out = _df(df, a.last_n)
+    return ToolOutput(out, [{"kind": "bars", "symbol": a.symbol, "tf": a.timeframe,
+                             "first": str(df.ts.iloc[0]), "last": str(df.ts.iloc[-1])}])
+
+
+class SqlArgs(BaseModel):
+    sql: str = Field(description="Read-only DuckDB SQL over the market DB (see db_schema)")
+    max_rows: int = Field(200, le=1000)
+
+
+@core_tool("sql_query", "Run read-only SQL on the market DB. Not filtered by as-of: add `avail_at <= <as-of>` "
+           "yourself. For heavier analysis use run_python or ask Quant for a tool.", SqlArgs)
+async def sql_query(ctx: ToolContext, a: SqlArgs):
+    df = await asyncio.to_thread(_sdk(ctx).query, a.sql)
+    return ToolOutput(_df(df, a.max_rows), [{"kind": "sql", "sql": a.sql}])
+
+
+class SearchDocsArgs(BaseModel):
+    query: str | None = Field(None, description="Keywords (Chinese or English), space separated = OR")
+    ticker: str | None = None
+    kind: Literal["report", "news"] | None = None
+    since: str | None = Field(None, description="ISO date, e.g. 2026-10-01")
+    limit: int = Field(20, le=100)
+
+
+@core_tool("search_docs", "Search broker/research reports and news. Returns metadata, extracted fields and a "
+           "preview; use read_doc for the text.", SearchDocsArgs)
+async def search_docs(ctx: ToolContext, a: SearchDocsArgs):
+    hits = docs.search(a.query, a.ticker, a.kind, a.since, a.limit)
+    if not hits and docs.count() == 0:
+        return {"hits": [], "note": "The document store is empty: no reports or news have been ingested yet. "
+                                    "Do not search again in this run; rely on market data."}
+    return {"hits": hits}
+
+
+class ReadDocArgs(BaseModel):
+    doc_id: int
+    offset: int = 0
+    length: int = Field(4000, le=12000)
+
+
+@core_tool("read_doc", "Read part of a stored report or news article.", ReadDocArgs)
+async def read_doc(ctx: ToolContext, a: ReadDocArgs):
+    d = docs.read(a.doc_id)
+    if d is None:
+        raise KeyError(f"no doc {a.doc_id}")
+    text = d.pop("content") or ""
+    d["content"] = text[a.offset:a.offset + a.length]
+    d["content_total_chars"] = len(text)
+    return ToolOutput(d, [{"kind": "doc", "doc_id": a.doc_id, "authority": d["authority"], "url": d["url"],
+                           "published_at": d["published_at"], "archive_url": d["archive_url"]}])
+
+
+# ======================================= tool development ==============================================
+
+@core_tool("list_tools", "All tools: core (built-in) and agent-built analytics, with descriptions.", NoArgs)
+async def list_tools(ctx: ToolContext, a: NoArgs):
+    reg = ctx.harness.registry
+    return [{"name": t.name, "origin": t.origin, "description": t.description[:200]}
+            for t in reg.tools.values()]
+
+
+class ToolSourceArgs(BaseModel):
+    name: str
+
+
+@core_tool("get_tool_source", "Source code of an agent-built tool (to reuse, review or improve it).", ToolSourceArgs)
+async def get_tool_source(ctx: ToolContext, a: ToolSourceArgs):
+    f = ctx.harness.registry.gen_dir / f"{a.name}.py"
+    if not f.exists():
+        raise KeyError(f"{a.name!r} is not an agent-built tool")
+    return f.read_text()
+
+
+class CreateToolArgs(BaseModel):
+    name: str = Field(description="snake_case, 3-40 chars, e.g. 'segment_relative_strength'")
+    description: str = Field(description="What it computes, inputs, output columns/units. Other agents read this.")
+    parameters: dict = Field(description="JSON Schema (type=object) of the keyword arguments of run()")
+    code: str = Field(description=(
+        "Python module defining `run(sdk, **params)` returning a DataFrame/dict/list/number, and `test(sdk)` "
+        "that asserts correctness (e.g. against hand-computed values on synthetic data). Data only via `sdk`: "
+        "sdk.bars(symbol, tf, start, end, last_n), sdk.bars_many(symbols, tf, start, end), sdk.query(sql), "
+        "sdk.universe(segment), sdk.segments(), sdk.tool(name)(**params), sdk.as_of. "
+        "Allowed imports: " + ", ".join(["numpy", "pandas", "pandas_ta_classic", "math", "statistics",
+                                          "datetime", "json", "re", "collections", "itertools", "functools"])))
+    example_params: dict = Field(description="Parameters for a real example run shown back to you")
+    overwrite: bool = Field(False, description="Replace an existing agent-built tool (version is bumped)")
+
+
+NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,39}$")
+
+
+def _git_commit(file, message: str) -> str:
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+    if git("rev-parse", "--verify", "HEAD").returncode != 0:
+        return "skipped (repository has no commits yet)"
+    rel = str(file.relative_to(ROOT))
+    git("add", rel)
+    r = git("commit", "-m", message, "--", rel)
+    return "committed" if r.returncode == 0 else f"commit failed: {r.stderr.strip()[:200]}"
+
+
+@core_tool("create_tool", "Build a new analytics tool (or improve one). It is statically checked, its test() and an "
+           "example run execute in the sandbox, and only if both pass is it registered for every agent and "
+           "committed to git. Check list_tools first to avoid duplicates.", CreateToolArgs)
+async def create_tool(ctx: ToolContext, a: CreateToolArgs):
+    reg = ctx.harness.registry
+    if not ctx.agent.can_create_tools:
+        raise PermissionError(f"{ctx.agent.name} cannot create tools; ask quant")
+    if not NAME_RE.match(a.name):
+        raise ValueError("name must match ^[a-z][a-z0-9_]{2,39}$")
+    if a.name in CORE:
+        raise ValueError(f"{a.name!r} is a core tool name")
+    target = reg.gen_dir / f"{a.name}.py"
+    old = reg.tools.get(a.name)
+    if old and not a.overwrite:
+        raise FileExistsError(f"{a.name!r} exists (v{old.meta.get('version', 1)}); pass overwrite=true to replace")
+    if a.parameters.get("type") != "object":
+        raise ValueError("parameters must be a JSON Schema with type='object'")
+    problems = check_code(a.code)
+    if "def run(" not in a.code or "def test(" not in a.code:
+        problems.append("code must define run(sdk, **params) and test(sdk)")
+    if problems:
+        return {"created": False, "problems": problems}
+
+    version = (old.meta.get("version", 1) + 1) if old else 1
+    authors = sorted(set((old.meta.get("authors", []) if old else []) + [ctx.agent.name]))
+    spec = {"name": a.name, "description": a.description, "parameters": a.parameters, "author": ctx.agent.name,
+            "authors": authors, "version": version, "created_at": iso()}
+    source = (f'"""Agent-built tool: {a.name} (v{version}, by {ctx.agent.name}). Generated by the harness."""\n'
+              f"SPEC = {pprint.pformat(spec, width=110, sort_dicts=False)}\n\n{a.code.strip()}\n")
+    staging = path("sandbox_dir") / "staging" / f"{a.name}.py"
+    staging.parent.mkdir(parents=True, exist_ok=True)
+    staging.write_text(source)
+
+    out = await run_job({"mode": "test", "module_path": str(staging), "params": a.example_params,
+                         "as_of": ctx.as_of})
+    if not out.get("ok"):
+        return {"created": False, "stage": "test/example run", "error": out.get("error"),
+                "traceback": out.get("traceback"), "stdout": out.get("stdout")}
+
+    shutil.move(staging, target)
+    reg.reload()
+    commit = _git_commit(target, f"tool: {'update' if old else 'add'} {a.name} v{version} (by {ctx.agent.name})") \
+        if settings()["harness"].get("auto_commit_tools", True) else "auto-commit disabled"
+    return {"created": True, "name": a.name, "version": version, "git": commit, "example_result": out["result"]}
+
+
+class RunPythonArgs(BaseModel):
+    code: str = Field(description="Python using `sdk`, `pd`, `np`; assign the answer to `result`. Same import "
+                                  "allowlist and sandbox as create_tool. For one-off analysis; build a tool if reusable.")
+
+
+@core_tool("run_python", "Run one-off sandboxed analysis code over the market DB.", RunPythonArgs)
+async def run_python(ctx: ToolContext, a: RunPythonArgs):
+    problems = check_code(a.code)
+    if problems:
+        raise ValueError("; ".join(problems))
+    out = await run_job({"mode": "exec", "code": a.code, "as_of": ctx.as_of})
+    if not out.get("ok"):
+        raise RuntimeError(f"{out.get('error')}\n{out.get('traceback', '')}")
+    return ToolOutput({"result": out["result"], "stdout": out.get("stdout", "")},
+                      [{"kind": "run_python", "code": a.code}])
+
+
+class ToolResultArgs(BaseModel):
+    call_id: int
+    offset: int = 0
+    length: int = Field(6000, le=20000)
+
+
+@core_tool("get_tool_result", "Page through a long, truncated tool result by its call id.", ToolResultArgs)
+async def get_tool_result(ctx: ToolContext, a: ToolResultArgs):
+    tc = ctx.harness.bb.get_tool_call(a.call_id)
+    if tc is None:
+        raise KeyError(f"no call #{a.call_id}")
+    text = tc["result"] or ""
+    return {"call_id": a.call_id, "tool": tc["tool"], "total_chars": len(text),
+            "text": text[a.offset:a.offset + a.length]}
+

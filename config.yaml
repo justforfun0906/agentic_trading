@@ -1,0 +1,63 @@
+# Harness configuration. Changing anything here that affects decisions = new code_version.
+
+team_id: TEAM_XXX          # TODO: fill in once assigned
+timezone: "+08:00"
+
+paths:
+  market_db: data/market.duckdb
+  docs_db: data/docs.sqlite
+  blackboard: data/harness.sqlite
+  generated_tools: harness/generated
+  sandbox_dir: data/sandbox
+  universe: harness/data/universe.csv
+  segments: harness/data/segments.yaml
+
+llm:
+  provider: alibaba
+  base_url: https://dashscope-intl.aliyuncs.com/compatible-mode/v1
+  temperature: 0
+  to_traditional: true      # OpenCC s2twp on agent text output
+  max_retries: 3
+  max_concurrent_requests: 12
+  request_timeout_s: 180
+  tiers:                    # pinned snapshots
+    strong: { model: qwen3.8-max-0902,          extra_body: { enable_thinking: false } }
+    mid:    { model: qwen3.7-plus-2026-05-26,   extra_body: { enable_thinking: false } }
+    light:  { model: qwen3.7-flash-2026-07-15,  extra_body: { enable_thinking: false } }
+
+harness:
+  max_delegation_depth: 2   # ask_agent may nest at most this deep
+  tool_result_max_chars: 6000
+  concurrency: 8            # parallel agent runs in fan-out steps (e.g. Bull/Bear over 150 stocks)
+  auto_commit_tools: true   # git-commit every tool an agent creates
+  sandbox:
+    timeout_s: 90
+    memory_mb: 3072
+    allowed_imports: [math, statistics, datetime, json, re, collections, itertools, functools,
+                      typing, dataclasses, decimal, numpy, pandas, pandas_ta_classic]
+
+data:
+  history_days: 400
+  timeframes: ["60m", "1d", "1w"]
+  fugle:
+    requests_per_minute: 55
+  us_symbols:               # yfinance tickers
+    indices: ["^GSPC", "^NDX", "^SOX", "^VIX", "^TNX", "DX-Y.NYB", "TWD=X", "^TWII"]
+    stocks: [TSM, NVDA, AMD, AVGO, MU, SMCI, DELL, MSFT, GOOGL, AMZN, META, AAPL, ARM, ANET, VRT, ORCL]
+
+fund:
+  name: 主動AI供應鏈動能輪動
+  theme: 以趨勢與動能訊號，在台灣AI供應鏈各次產業間動態輪動，並以紀律化風控控制回檔
+  philosophy: >-
+    台灣是全球AI硬體供應鏈的核心，從晶圓代工、先進封裝、IC設計，到伺服器、散熱電源、PCB材料與高速傳輸，
+    皆受惠於雲端與AI資本支出的長期成長。然而各環節景氣與資金輪動快速，單押單一族群風險偏高。本ETF由AI
+    Agent每日整合價量趨勢、法人籌碼、月營收、機構研究報告與國際產業訊息，辨識動能最強的次產業與個股並動態
+    調整權重；同時以趨勢濾網、波動度加權、次產業集中度上限，並於市場轉弱時提高現金與金融電信等防禦部位，
+    追求優於大盤之報酬並控制回檔幅度。
+  guidance:                 # soft targets for agents; hard limits are enforced in code (Compliance)
+    ai_sleeves_min: 0.60
+    holdings_target: [23, 27]
+    cash_plan: [0.03, 0.20]
+    name_cap: 0.08
+    tsmc_cap: 0.22
+    segment_cap: 0.30

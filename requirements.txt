@@ -1,0 +1,18 @@
+# document conversion
+pymupdf4llm
+markitdown[docx]
+# harness
+openai>=1.40
+pydantic>=2.6
+python-dotenv>=1.0
+pyyaml>=6.0
+opencc-python-reimplemented>=0.1.7
+duckdb>=1.0
+pandas>=2.2
+numpy>=1.26
+pandas-ta-classic>=0.3
+# data
+fugle-marketdata>=2.0
+yfinance>=0.2.40
+requests>=2.31
+pytest>=8.0
