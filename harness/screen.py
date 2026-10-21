@@ -1,7 +1,6 @@
 """Uptrend screen: which stocks get Bull/Bear reports. Deterministic code, no LLM, parameters in config `screen:`.
 
-Uptrend (standard definition): close > MA50, MA20 > MA50, and MA50 rising over `ma_slope_days`, with 20-day average
-turnover ≥ `min_turnover_20d`. Analysis list = uptrend AI names + uptrend defensive names + `core_exempt` + current
+Uptrend: moving averages in bullish order, MA5 > MA20 > MA50, with 20-day average turnover ≥ `min_turnover_20d`. Analysis list = uptrend AI names + uptrend defensive names + `core_exempt` + current
 holdings. off_theme names never enter. New buys must come from this list (Compliance).
 """
 from __future__ import annotations
@@ -26,7 +25,7 @@ def snapshot(sdk: SDK, codes: list[str] | None = None) -> pd.DataFrame:
     rows = []
     for code, g in bars.groupby("symbol"):
         c, v = g.close.reset_index(drop=True), g.volume.reset_index(drop=True)
-        ma = {n: c.rolling(n).mean() for n in (cfg["ma_short"], cfg["ma_mid"], 120)}
+        ma = {n: c.rolling(n).mean() for n in (cfg["ma_fast"], cfg["ma_short"], cfg["ma_mid"], 120)}
         ma50, k = ma[cfg["ma_mid"]], cfg["ma_slope_days"]
         ret = lambda n: c.iloc[-1] / c.iloc[-1 - n] - 1 if len(c) > n else None
         daily = c.pct_change()
@@ -37,6 +36,7 @@ def snapshot(sdk: SDK, codes: list[str] | None = None) -> pd.DataFrame:
             "vs_ma20": c.iloc[-1] / ma[cfg["ma_short"]].iloc[-1] - 1,
             "vs_ma50": c.iloc[-1] / ma50.iloc[-1] - 1,
             "vs_ma120": c.iloc[-1] / ma[120].iloc[-1] - 1 if len(c) >= 120 else None,
+            "ma5_gt_ma20": bool(ma[cfg["ma_fast"]].iloc[-1] > ma[cfg["ma_short"]].iloc[-1]),
             "ma20_gt_ma50": bool(ma[cfg["ma_short"]].iloc[-1] > ma50.iloc[-1]),
             "ma50_slope": ma50.iloc[-1] / ma50.iloc[-1 - k] - 1 if len(c) > cfg["ma_mid"] + k else None,
             "turnover_20d": (c * v).tail(20).mean(),
@@ -49,8 +49,9 @@ def screen(sdk: SDK, holdings: list[str] | None = None) -> pd.DataFrame:
     """snapshot() plus flags: uptrend, liquid, group, reason ('uptrend' / 'core_exempt' / 'holding' / '')."""
     cfg = settings()["screen"]
     s = snapshot(sdk)
-    enough = s.n_bars.fillna(0) > cfg["ma_mid"] + cfg["ma_slope_days"]
-    s["uptrend"] = enough & (s.vs_ma50 > 0) & s.ma20_gt_ma50.fillna(False).astype(bool) & (s.ma50_slope > 0)
+    enough = s.n_bars.fillna(0) >= cfg["ma_mid"]
+    s["uptrend"] = (enough & s.ma5_gt_ma20.fillna(False).astype(bool)
+                    & s.ma20_gt_ma50.fillna(False).astype(bool))
     s["liquid"] = s.turnover_20d >= cfg["min_turnover_20d"]
     s["group"] = s.segment.map(lambda g: "off_theme" if g == "off_theme" else
                                "defensive" if g in cfg["defensive_segments"] else "ai")

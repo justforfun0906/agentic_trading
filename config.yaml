@@ -65,10 +65,11 @@ fund:
     segment_cap: 0.30
 
 screen:                     # uptrend screen (harness/screen.py): decides who gets Bull/Bear reports. 0 tokens.
+  ma_fast: 5                # uptrend = MA5 > MA20 > MA50 (bullish alignment)
   ma_short: 20
   ma_mid: 50
-  ma_slope_days: 10         # MA50 today > MA50 this many days ago
+  ma_slope_days: 10         # MA50 slope over this many days: reported as an indicator, not part of the definition
   min_turnover_20d: 3.0e+8  # NT$, 20-day average of close × volume
   ai_segments_exclude: [ballast_financials, ballast_telecom_staples, off_theme]
   defensive_segments: [ballast_financials, ballast_telecom_staples]
-  core_exempt: ["2330", "2454", "2317", "2308", "2382", "3711"]   # always analysed, uptrend or not
+  core_exempt: ["2330", "2454", "2317", "2382", "3711"]   # always analysed, uptrend or not

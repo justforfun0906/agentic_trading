@@ -94,6 +94,28 @@ class StrategyDoc(BaseModel):
         return self
 
 
+# --- D-Plan narrative (the Trader explains decisions; code builds the rest of the D-Plan) -------------------
+class NarrativeMarketView(BaseModel):
+    basis_keys: list[str] = Field(min_length=1, max_length=10, description="Market-level fact keys (mkt:*, seg:*)")
+    logic: str = Field(min_length=20, max_length=1000, description="From the facts to regime and stance")
+    regime: Literal["risk_on", "neutral", "risk_off"]
+    stance: Literal["aggressive", "neutral", "defensive"]
+    counter_evidence: str | None = Field(None, max_length=500, description="Signals against this view, or null")
+
+
+class NarrativeInference(BaseModel):
+    tickers: list[str] = Field(min_length=1, description="Tickers this inference explains (one or a few related)")
+    premise_keys: list[str] = Field(min_length=1, max_length=10, description="Fact keys from the fact book")
+    logic: str = Field(min_length=20, max_length=1000, description="Facts + our declared strategy rules → conclusion")
+    conclusion: str = Field(max_length=300)
+    counter_evidence: str | None = Field(None, max_length=500)
+
+
+class DPlanNarrative(BaseModel):
+    market_view: NarrativeMarketView
+    inferences: list[NarrativeInference] = Field(min_length=1, max_length=60)
+
+
 # --- Bull / Bear -----------------------------------------------------------------------------------------
 class Argument(BaseModel):
     point: str
@@ -186,4 +208,5 @@ class Answer(BaseModel):
 SCHEMAS: dict[str, type[BaseModel]] = {
     "DirectionReport": DirectionReport, "StrategyDoc": StrategyDoc, "StockView": StockView, "Portfolio": Portfolio,
     "TradeDecision": TradeDecision, "SentinelReport": SentinelReport, "Answer": Answer,
+    "DPlanNarrative": DPlanNarrative,
 }

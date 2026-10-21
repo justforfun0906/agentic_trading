@@ -8,7 +8,7 @@ import logging
 from .agent import AgentResult, Harness
 import yaml
 
-from .config import ROOT, code_version, path, settings
+from .config import ROOT, code_version, iso, path, settings
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ async def _fan_out(h: Harness, agent: str, tasks: list[tuple[str, str, dict]], r
 async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict:
     """Director → uptrend screen → Bull/Bear on the analysis list → Trader. Returns a summary of what was produced."""
     run_id = h.start_run("day0", as_of, {"tickers": tickers})
+    started = iso()
     summary: dict = {"run_id": run_id}
     try:
         # 1. direction
@@ -74,15 +75,32 @@ async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict
         outside = [x["ticker"] for x in t.result["holdings"] if x["ticker"] not in {k for k, _, _ in items}]
         if outside:
             raise RuntimeError(f"trader picked stocks outside the analysis list: {outside}")
+        listed_set = {k for k, _, _ in items}
+        try:
+            weights, cnotes = enforce_compliance(h, run_id, t.result, set(), listed_set)
+        except RuntimeError as e:     # one chance for the Trader to fix what needs judgment
+            t = await h.run_agent("trader", (
+                f"你的初始投資組合未通過合規檢查：{e}。請修正後重新提交完整的投資組合（只能從分析名單選股）。"), run_id,
+                context={"bull_bear_digest": digest, "analysis_list": sorted(listed_set),
+                         "previous": t.result})
+            if t.status != "ok":
+                raise RuntimeError(f"trader failed on the compliance retry: {t.result}")
+            weights, cnotes = enforce_compliance(h, run_id, t.result, set(), listed_set)
+        summary["compliance_notes"] = cnotes
         h.bb.put_artifact(run_id, "trader", "portfolio", "current", t.result)
         for hold in t.result["holdings"]:
             h.bb.put_artifact(run_id, "trader", "thesis", hold["ticker"], hold["thesis"])
-        summary["portfolio"] = [(x["ticker"], x["sleeve"], x["target_weight"]) for x in t.result["holdings"]]
-        summary["cash_target"] = t.result["cash_target"]
-        h.bb.end_run(run_id, "ok")
+        summary["portfolio"] = [(x["ticker"], x["sleeve"], weights.get(x["ticker"])) for x in t.result["holdings"]]
+        summary["cash_target"] = round(1 - sum(weights.values()), 4)
+        summary["dplan"] = await make_dplan(h, run_id, as_of, weights, tuple(d.result["cash_range"]), started)
+        h.bb.end_run(run_id, "ok" if summary["dplan"]["file"] else "failed")
     except Exception as e:
         log.exception("day0 failed")
         summary["error"] = str(e)
+        try:   # still leave a validated plan behind if one is possible
+            summary["dplan"] = await make_dplan(h, run_id, as_of, None, (0.0, 0.25), started, failure=str(e)[:80])
+        except Exception as e2:
+            summary["dplan_error"] = str(e2)
         h.bb.end_run(run_id, "failed")
     return summary
 
@@ -90,6 +108,7 @@ async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict
 async def daily(h: Harness, as_of: str) -> dict:
     """Sentinel → (major changes) Bull/Bear refresh → Trader decision. An empty decision = no-trade day."""
     run_id = h.start_run("daily", as_of)
+    started = iso()
     summary: dict = {"run_id": run_id}
     try:
         port = h.bb.get_artifact("portfolio", "current")
@@ -106,6 +125,8 @@ async def daily(h: Harness, as_of: str) -> dict:
         summary["major"] = [(i["scope"], i["reason"]) for i in major]
         if not major:
             summary["decision"] = "no_trade"
+            summary["dplan"] = await make_dplan(h, run_id, as_of, None, (0.0, 0.25), started,
+                                                failure="哨兵判斷無重大變化")
             h.bb.end_run(run_id, "ok")
             return summary
 
@@ -124,13 +145,42 @@ async def daily(h: Harness, as_of: str) -> dict:
         if outside:
             raise RuntimeError(f"trader bought stocks outside the analysis list: {outside}")
         h.bb.put_artifact(run_id, "trader", "trade_decision", as_of[:10], t.result)
+        for u in t.result.get("thesis_updates", []):
+            if u.get("ticker") and u.get("thesis"):
+                h.bb.put_artifact(run_id, "trader", "thesis", u["ticker"], u["thesis"])
         summary["decision"] = t.result
-        h.bb.end_run(run_id, "ok")
+        if not t.result["changes"]:
+            summary["dplan"] = await make_dplan(h, run_id, as_of, None, (0.0, 0.25), started,
+                                                failure="交易員判斷維持現有部位")
+        else:
+            current = current_weights(port["content"])
+            targets = dict(current)
+            for c in t.result["changes"]:
+                targets[c["ticker"]] = 0.0 if c.get("action") == "SELL_ALL" else float(c.get("target_weight") or 0)
+            fake = {"holdings": [{"ticker": k, "target_weight": v} for k, v in targets.items() if v > 0]}
+            weights, cnotes = enforce_compliance(h, run_id, fake, set(held), listed)
+            weights.update({k: 0.0 for k, v in targets.items() if v == 0})
+            summary["compliance_notes"] = cnotes
+            summary["dplan"] = await make_dplan(h, run_id, as_of, weights, (0.0, 0.25), started)
+        h.bb.end_run(run_id, "ok" if summary["dplan"]["file"] else "failed")
     except Exception as e:
         log.exception("daily failed")
         summary["error"] = str(e)
+        try:
+            summary["dplan"] = await make_dplan(h, run_id, as_of, None, (0.0, 0.25), started, failure=str(e)[:80])
+        except Exception as e2:
+            summary["dplan_error"] = str(e2)
         h.bb.end_run(run_id, "failed")
     return summary
+
+
+def current_weights(port: dict) -> dict[str, float]:
+    """Actual weights from the latest DataPack when there is one, else the last target portfolio."""
+    from . import datapack
+    dp = datapack.latest()
+    if dp and dp.get("holdings"):
+        return {x["code"]: x["tradable_weight"] for x in dp["holdings"] if x.get("tradable_weight")}
+    return {x["ticker"]: x["target_weight"] for x in port["holdings"]}
 
 
 STRATEGY_TASK = """撰寫本基金要繳交給主辦單位的「ETF 投資策略說明文件」（StrategyDoc）。
@@ -147,6 +197,8 @@ STRATEGY_TASK = """撰寫本基金要繳交給主辦單位的「ETF 投資策略
 不可寫成已在使用；也不要寫 system_facts 沒有的方法（例如波動度加權、停損比例、目標報酬數字）。
 不要寫內部工具或程式名稱（讀者是主辦單位），也不要自行加上 system_facts 沒有的條件式承諾（例如「平時零配置」）。
 selection_factors 要有一項列出 data_planned_in_prelims，並寫明「預計於初賽期間納入」。
+凡是描述新買進條件的地方（理念、因子、規則），都要同時寫明核心權值股豁免（列出代號），否則買進未達多頭排列的核心股會與文件矛盾。
+philosophy 請控制在 200–270 字，保留緩衝。不要使用英文內部代號（例如 ballast、off_theme、segment 名稱）。
 請用你自己的話撰寫。不需要查市場資料；若引用任何數字，必須來自工具結果或 system_facts。"""
 
 
@@ -161,7 +213,7 @@ def strategy_facts() -> dict:
             "ai_segments": [k for k in seg if k not in cfg["screen"]["ai_segments_exclude"]],
             "defensive_segments": cfg["screen"]["defensive_segments"],
             "never_bought": "off_theme（塑化、鋼鐵、航運、水泥等非主題類股）不會買進",
-            "uptrend_screen": ("新買進只能來自分析名單：收盤 > MA50、MA20 > MA50、MA50 較 10 日前上升、"
+            "uptrend_screen": ("新買進只能來自分析名單：均線多頭排列（5 日 > 20 日 > 50 日均線）且"
                                "20 日平均成交值 ≥ 3 億的 AI 供應鏈與防禦股，加上核心權值股 "
                                f"{cfg['screen']['core_exempt']}"),
             "sleeves": ("核心（台積電與流動性佳的 AI 龍頭）/ 衛星（動能最強的 AI 次產業）/ 防禦（金融、電信與民生必需）/ "
@@ -250,3 +302,104 @@ def run_screen(h: Harness, run_id: int, as_of: str, holdings: list[str] | None =
 
 def dump(summary: dict) -> str:
     return json.dumps(summary, ensure_ascii=False, indent=2, default=str)
+
+
+# ======================================= compliance + D-Plan ==========================================
+NARRATIVE_TASK = """為明天的 D-Plan 撰寫決策說明（DPlanNarrative）。持股權重已經決定（見背景資料 decisions / unchanged），
+你只負責說明「為什麼」：
+1. market_view：引用市場層級的事實（mkt:*、seg:*）判斷 regime 與 stance，logic 寫出推導，counter_evidence 寫反方訊號。
+2. inferences：每一檔 decisions 與 unchanged 的股票都必須被至少一筆推論涵蓋（tickers 欄位）。相關股票可合併為一筆。
+   premise_keys 只能使用 fact_book 裡存在的 key（stk:代號、seg:次產業、mkt:指標），logic 要連結事實與本基金宣告的
+   投資理念與選股因子（趨勢篩選、次產業輪動、核心/衛星/防禦/現金），並參考 theses 的持有理由。
+   SELL_ALL / TRIM 要說明為何減碼或讓位；BUY / ADD 要說明為何現在進場。
+只能使用 fact_book 的數字；不得引用 fact_book 以外的數據。"""
+
+
+def enforce_compliance(h: Harness, run_id: int, port: dict, held: set[str], listed: set[str]) -> tuple[dict, list[str]]:
+    """Check the Trader's targets; repair what code may repair. Returns ({ticker: weight}, notes); raises if the
+    portfolio still breaks a rule that needs judgment (holdings count, Active Share)."""
+    from . import compliance
+    weights = {x["ticker"]: x["target_weight"] for x in port["holdings"]}
+    v = compliance.check(weights, held=held, analysis_list=listed)
+    notes = [f"violation: {x}" for x in v]
+    if v:
+        weights, fixes = compliance.repair(weights, held=held, analysis_list=listed)
+        notes += [f"repair: {x}" for x in fixes]
+        left = compliance.check(weights, held=held, analysis_list=listed)
+        if left:
+            raise RuntimeError("compliance: " + "; ".join(map(str, left)))
+    h.bb.put_artifact(run_id, "code", "compliance", "latest", {"weights": weights, "notes": notes})
+    return weights, notes
+
+
+async def make_dplan(h: Harness, run_id: int, as_of: str, targets: dict[str, float] | None,
+                     cash_range: tuple[float, float], started: str, failure: str | None = None) -> dict:
+    """Build, validate and write the D-Plan. targets=None → the no-trade plan (keep everything)."""
+    from . import dplan, dplan_build
+    from .facts import FactBook
+    from .screen import screen as run_screen_df
+    from .tools_core import _sdk
+    sdk = _sdk(type("Ctx", (), {"as_of": as_of}))
+    trade_date = dplan_build.next_trade_date(as_of)
+    dpk = dplan_build.load_datapack(trade_date)
+    book, notes = dplan_build.book_from(dpk, sdk, trade_date, list(targets or {}))
+    scr = run_screen_df(sdk, sorted(book.holdings))
+    fb = FactBook(sdk)
+    fb.market()
+    if targets is None:
+        decisions, unchanged = [], sorted(book.holdings)
+    else:
+        decisions, unchanged = dplan_build.plan_decisions(targets, book)
+    tickers = sorted({d["ticker"] for d in decisions} | set(unchanged))
+    fb.stocks(scr, tickers)
+    seg_of = dict(zip(scr.code, scr.segment))
+    fb.segments(scr, sorted({seg_of[t] for t in tickers if t in seg_of}))
+
+    narrative = None
+    if targets is not None and tickers:
+        theses = {}
+        for t in tickers:
+            a = h.bb.get_artifact("thesis", t)
+            if a:
+                theses[t] = a["content"].get("why_hold")
+        ctx = {"trade_date": trade_date, "decisions": decisions, "unchanged": unchanged, "theses": theses,
+               "fact_book": fb.catalogue()}
+        task = NARRATIVE_TASK
+        for attempt in range(2):
+            r = await h.run_agent("trader", task, run_id, context=ctx, schema="DPlanNarrative")
+            if r.status != "ok":
+                notes.append(f"narrative attempt {attempt + 1}: {r.status}")
+                continue
+            covered = {t for x in r.result["inferences"] for t in x["tickers"]}
+            cited = {k for x in r.result["inferences"] for k in x["premise_keys"]} | set(r.result["market_view"]["basis_keys"])
+            unknown = sorted(cited - set(fb.facts))
+            missing = sorted(set(tickers) - covered)
+            if not missing and not unknown:
+                narrative = r.result
+                break
+            notes.append(f"narrative attempt {attempt + 1}: missing {missing}, unknown keys {unknown}")
+            task = (NARRATIVE_TASK + f"\n\n上一版被退回：未涵蓋 {missing}；不存在的 key {unknown}。請修正後重交完整版本。")
+    if narrative is None:
+        if targets is not None:
+            failure = failure or "決策說明未完成"
+        decisions, unchanged = [], sorted(book.holdings)
+        narrative = dplan_build.no_trade_narrative(fb, book, failure or "no-trade")
+        notes.append(f"no-trade plan: {failure}")
+
+    meta = dplan_build.metadata(h, run_id, started)
+    plan, more = dplan_build.assemble(book, fb, narrative, decisions, unchanged, cash_range, meta)
+    notes += more
+    issues = dplan.validate(plan, book, dplan.filename(book.team_id, book.trade_date))
+    out = None
+    if not issues:
+        out = str(dplan.write(plan))
+    else:
+        rej = ROOT / settings()["paths"]["dplan_dir"] / "rejected" / dplan.filename(book.team_id, book.trade_date)
+        rej.parent.mkdir(parents=True, exist_ok=True)
+        rej.write_text(json.dumps(plan, ensure_ascii=False, indent=2))
+        notes.append(f"plan failed validation; saved to {rej}")
+    record = {"trade_date": trade_date, "file": out, "issues": [str(i) for i in issues], "notes": notes,
+              "n_orders": len(plan["orders"]), "posture": plan["market_view"]["posture"],
+              "datapack": bool(dpk)}
+    h.bb.put_artifact(run_id, "code", "dplan", trade_date, {**record, "plan": plan})
+    return record

@@ -17,3 +17,4 @@ yfinance>=0.2.40
 requests>=2.31
 pytest>=8.0
 discord.py==2.7.1
+jsonschema==4.25.1       # D-Plan schema validation

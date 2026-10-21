@@ -214,7 +214,7 @@ class ScreenArgs(BaseModel):
     only_listed: bool = Field(True, description="Only stocks on the analysis list (False = all 150)")
 
 
-@core_tool("uptrend_screen", "Deterministic uptrend screen (config `screen:`): close>MA50, MA20>MA50, MA50 rising, "
+@core_tool("uptrend_screen", "Deterministic uptrend screen (config `screen:`): MA5 > MA20 > MA50, "
            "20d turnover ≥ 3億; analysis list = uptrend AI + uptrend defensive + core exemptions + holdings. New buys "
            "must come from this list. Rows carry the standard indicator snapshot.", ScreenArgs)
 async def uptrend_screen(ctx: ToolContext, a: ScreenArgs):

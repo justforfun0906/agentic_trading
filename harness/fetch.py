@@ -266,6 +266,8 @@ def daily(mdb: MarketDB | None = None):
     start = (date.today() - timedelta(days=14)).isoformat()
     log.info("official rows: %s", official_latest(mdb))
     log.info("index rows: %s", finmind_daily(mdb, TW_INDICES, start))
+    # fills any session the official endpoint no longer serves (it only has the latest one); never overwrites it
+    log.info("stock gap-fill rows: %s", finmind_daily(mdb, {u["code"]: u["code"] for u in universe()}, start))
     log.info("US daily rows: %s", yf_us_daily(mdb, "1mo"))
     log.info("TW 60m rows: %s", tw_60m(mdb, 5))
     log.info("splits: %s", yf_splits(mdb))
