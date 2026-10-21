@@ -188,15 +188,19 @@ class FactBook:
                     vals[f] = float(g[f])
             parts.append(f"本益比 {vals.get('per', float('nan')):.1f}（近一年第 {vals.get('per_pctile_1y', float('nan')):.0f} 百分位）、"
                          f"股價淨值比 {vals.get('pbr', float('nan')):.2f}")
-            srcs.append(self.src_dataset("valuation", market, self.sdk.as_of.strftime("%Y-%m-%d")))
+            srcs.append(self.src_dataset("valuation", market, str(g.get("valuation_date"))))
         if pd.notna(g.get("revenue_yoy_pct")):
             for f in ("revenue_e8", "revenue_yoy_pct", "revenue_mom_pct", "revenue_yoy_3m_avg_pct"):
                 if pd.notna(g.get(f)):
                     vals[f] = float(g[f])
-            parts.append(f"{g.get('revenue_month')} 營收 {vals.get('revenue_e8', float('nan')):,.1f} 億，年增 "
-                         f"{vals['revenue_yoy_pct']:+.1f}%、月增 {vals.get('revenue_mom_pct', float('nan')):+.1f}%，近 3 月平均年增 "
-                         f"{vals.get('revenue_yoy_3m_avg_pct', float('nan')):+.1f}%")
-            srcs.append(self.src_dataset("revenue", market, self.sdk.as_of.strftime("%Y-%m-%d")))
+            text = f"{g.get('revenue_month')} 營收 {vals.get('revenue_e8', float('nan')):,.1f} 億，年增 {vals['revenue_yoy_pct']:+.1f}%"
+            if "revenue_mom_pct" in vals:
+                text += f"、月增 {vals['revenue_mom_pct']:+.1f}%"
+            if "revenue_yoy_3m_avg_pct" in vals:
+                text += f"，近 3 月平均年增 {vals['revenue_yoy_3m_avg_pct']:+.1f}%"
+            parts.append(text)
+            month_end = (pd.Timestamp(f"{g.get('revenue_month')}-01") + pd.offsets.MonthEnd(0)).strftime("%Y-%m-%d")
+            srcs.append(self.src_dataset("revenue", market, month_end))
         if not vals:
             return None
         k = f"chip:{t}"

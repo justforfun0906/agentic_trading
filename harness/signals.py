@@ -28,6 +28,7 @@ def snapshot(sdk: SDK, codes: list[str]) -> pd.DataFrame:
         for c, g in val.groupby("symbol"):
             w = g.pivot(index="date", columns="field", values="value").sort_index()
             last = w.iloc[-1]
+            out[c]["valuation_date"] = str(w.index[-1])[:10]
             for f in ("per", "pbr", "dividend_yield"):
                 if f in w and pd.notna(last.get(f)):
                     out[c][f] = float(last[f])
