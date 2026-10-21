@@ -328,6 +328,48 @@ async def active_share_tool(ctx: ToolContext, a: ActiveShareArgs):
     return {"min": rows[0], "n_etfs": len(rows), "rows": rows}
 
 
+class SupplyChainArgs(BaseModel):
+    ticker: str
+
+
+@core_tool("supply_chain", "Supply-chain profile of a TW stock from its latest annual report (MOPS filing; every "
+           "relation quotes the filing): products and revenue mix, position, themes, suppliers/customers/competitors "
+           "(linked to universe codes), brands named; plus which other filings name it, its peers by market-residual "
+           "return correlation, and next-day sensitivity to US AI names.", SupplyChainArgs)
+async def supply_chain_tool(ctx: ToolContext, a: SupplyChainArgs):
+    from .supply_chain import digest
+    d = await asyncio.to_thread(digest, ctx.harness.bb, a.ticker)
+    if not d:
+        raise LookupError(f"no supply-chain data for {a.ticker} yet")
+    prof = ctx.harness.bb.get_artifact("supply_chain", a.ticker)
+    src = [{"kind": "doc", "doc_id": prof["content"]["source_doc_id"], "authority": "mops",
+            "url": prof["content"]["source_url"]}] if prof else []
+    return ToolOutput(d, src)
+
+
+class ThemeArgs(BaseModel):
+    theme: str | None = Field(None, description="One of the theme labels (see list when omitted)")
+    brand: str | None = Field(None, description="Or: stocks whose filing names this brand, e.g. 'NVIDIA', 'Apple'")
+
+
+@core_tool("theme_members", "Which of the 150 stocks belong to a supply-chain theme (e.g. 散熱/液冷, 光通訊/CPO/矽光子) "
+           "or name a brand (e.g. NVIDIA) in their annual report. Omit both to list the themes.", ThemeArgs)
+async def theme_members(ctx: ToolContext, a: ThemeArgs):
+    from .supply_chain import THEMES
+    if not a.theme and not a.brand:
+        return {"themes": THEMES}
+    names = {u["code"]: u["name"] for u in universe()}
+    rows = []
+    for art in ctx.harness.bb.list_artifacts("supply_chain"):
+        p = ctx.harness.bb.get_artifact("supply_chain", art["key"])["content"]
+        hit = (a.theme and a.theme in p["themes"]) or \
+              (a.brand and any(a.brand.lower() in b.lower() for b in p["brands_mentioned"]))
+        if hit:
+            rows.append({"code": art["key"], "name": names.get(art["key"]), "ai_exposure": p["ai_exposure"],
+                         "themes": p["themes"], "summary": p["summary"][:80]})
+    return {"theme": a.theme, "brand": a.brand, "n": len(rows), "members": rows}
+
+
 class SqlArgs(BaseModel):
     sql: str = Field(description="Read-only DuckDB SQL over the market DB (see db_schema)")
     max_rows: int = Field(200, le=1000)

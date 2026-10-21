@@ -13,6 +13,7 @@ Sources:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import time
 from datetime import date, datetime, timedelta
@@ -20,7 +21,7 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 import requests
 
-from .config import TPE, env, settings, universe
+from .config import TPE, env, iso, settings, universe
 from .marketdb import TW_CLOSE_AVAIL, US_CLOSE_AVAIL, MarketDB, db
 
 log = logging.getLogger(__name__)
@@ -485,6 +486,121 @@ def etf_holdings(mdb: MarketDB) -> int:
     return total
 
 
+TWSE_DOC = "https://doc.twse.com.tw/server-java/t57sb01"
+
+
+def _annual_report_section(pdf_path) -> tuple[str, int, int] | None:
+    """The business section of a TW annual report (營運概況: 業務內容 … through 從業員工): (text, first, last page).
+    Table-of-contents pages (dotted leaders) are skipped."""
+    import re
+    import pymupdf
+    with pymupdf.open(pdf_path) as doc:
+        pages = [p.get_text() for p in doc]
+    body = lambda t: not re.search(r"[.．…]{8,}", t)
+    start = next((i for i, t in enumerate(pages) if body(t) and "業務內容" in t
+                  and re.search(r"業務範圍|營業範圍|所營業務|經營業務", t)), None)
+    if start is None:
+        start = next((i for i, t in enumerate(pages) if body(t) and "營運概況" in t and "業務" in t), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start + 1, len(pages)) if body(pages[i]) and "從業員工" in pages[i]), start + 8)
+    end = min(end, start + 12, len(pages) - 1)
+    return "\n".join(pages[start:end + 1])[:40000], start + 1, end + 1
+
+
+def annual_reports(codes: list[str] | None = None, years: tuple[str, ...] = ("115", "114")) -> dict:
+    """Latest 股東會年報 per company from the TWSE document server (MOPS filings), business section only, into
+    the document store as kind='filing' (authority mops). The PDF itself is not kept."""
+    import re
+    import tempfile
+    from .data import docs
+    names = {u["code"]: u["name"] for u in universe()}
+    codes = codes or list(names)
+    have = {d["tickers"] for d in docs.search(None, None, "filing", None, 1000)}
+    stats = {"stored": 0, "skipped": 0, "missing": []}
+    for code in codes:
+        if json.dumps([code]) in have:
+            stats["skipped"] += 1
+            continue
+        found = None
+        for y in years:
+            try:
+                r = requests.post(TWSE_DOC, data={"step": "1", "colorchose": "1", "TYPEK": "", "co_id": code,
+                                                  "year": y, "mtype": "F", "dtype": "F04"}, headers=UA, timeout=30)
+                r.encoding = "big5"
+                files = re.findall(r'readfile2\("F","\w+","([^"]+\.pdf)"\)', r.text)
+                up = re.findall(r"(\d{3}/\d{2}/\d{2}) \d{2}:\d{2}:\d{2}", r.text)
+            except requests.RequestException as e:
+                log.warning("annual report %s %s: %s", code, y, e)
+                files = []
+            time.sleep(2)
+            if files:
+                found = (y, files[0], up[0] if up else None)
+                break
+        if not found:
+            stats["missing"].append(code)
+            continue
+        y, fname, uploaded = found
+        try:
+            r = requests.post(TWSE_DOC, data={"step": "9", "kind": "F", "co_id": code, "filename": fname},
+                              headers=UA, timeout=60)
+            r.encoding = "big5"
+            link = re.search(r"(/pdf/[^'\" >]+\.pdf)", r.text).group(1)
+            time.sleep(2)
+            pdf = requests.get("https://doc.twse.com.tw" + link, headers=UA, timeout=180)
+            pdf.raise_for_status()
+            with tempfile.NamedTemporaryFile(suffix=".pdf") as tmp:
+                tmp.write(pdf.content)
+                tmp.flush()
+                sec = _annual_report_section(tmp.name)
+        except Exception as e:
+            log.warning("annual report %s %s: %s", code, fname, e)
+            stats["missing"].append(code)
+            continue
+        if not sec:
+            log.warning("annual report %s: business section not found", code)
+            stats["missing"].append(code)
+            continue
+        text, p0, p1 = sec
+        published = (f"{int(uploaded[:3]) + 1911}-{uploaded[4:6]}-{uploaded[7:9]}T00:00:00+08:00" if uploaded
+                     else f"{int(y) + 1911}-06-30T00:00:00+08:00")
+        docs.add_doc("filing", f"{code} {names.get(code, '')} 股東會年報（{int(y) - 1 + 1911} 年度）營運概況 p{p0}-{p1}",
+                     text, "MOPS 公開資訊觀測站", "mops", f"{TWSE_DOC}?step=1&co_id={code}&year={y}&mtype=F&dtype=F04",
+                     published, [code], fields={"file": fname, "pages": [p0, p1], "report_year": int(y) - 1 + 1911,
+                                                "restricted": False})
+        stats["stored"] += 1
+        log.info("annual report %s: %s p%d-%d, %d chars", code, fname, p0, p1, len(text))
+        time.sleep(2)
+    return stats
+
+
+MOPS_PROFILE = "https://mops.twse.com.tw/mops/api/t05st03"
+
+
+def company_profiles(codes: list[str]) -> int:
+    """MOPS 公司基本資料 (主要經營業務, 產業類別) as kind='filing' docs, for companies without an annual report yet
+    (e.g. newly listed). Thinner than an annual report, but official."""
+    from .data import docs
+    names = {u["code"]: u["name"] for u in universe()}
+    n = 0
+    for code in codes:
+        try:
+            r = requests.post(MOPS_PROFILE, json={"companyId": code}, headers={**UA, "Content-Type": "application/json"},
+                              timeout=30).json()["result"]
+        except Exception as e:
+            log.warning("mops profile %s: %s", code, e)
+            continue
+        val = lambda k: (r.get(k) or {}).get("value") or ""
+        text = (f"公司名稱：{val('companyName')}\n產業類別：{val('industryCategory')}\n主要經營業務：{val('mainBusiness')}\n"
+                f"上市（櫃）日期：{val('listingDate') or val('OTCDate')}\n網址：{val('internetAddress')}")
+        if docs.add_doc("filing", f"{code} {names.get(code, '')} 公司基本資料（MOPS t05st03）", text, "MOPS 公開資訊觀測站",
+                        "mops", f"https://mops.twse.com.tw/mops/#/web/t05st03?companyId={code}", iso(), [code],
+                        fields={"kind": "company_profile", "restricted": False}):
+            n += 1
+        time.sleep(1)
+    return n
+
+
 def p0_backfill(mdb: MarketDB | None = None):
     mdb = mdb or db()
     start1y = (date.today() - timedelta(days=380)).isoformat()
@@ -533,7 +649,7 @@ def daily(mdb: MarketDB | None = None):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["backfill", "daily", "p0-backfill", "status"])
+    p.add_argument("cmd", choices=["backfill", "daily", "p0-backfill", "annual-reports", "status"])
     a = p.parse_args()
     if a.cmd == "backfill":
         backfill()
@@ -541,6 +657,9 @@ def main():
         daily()
     elif a.cmd == "p0-backfill":
         p0_backfill()
+    elif a.cmd == "annual-reports":
+        print(annual_reports())
+        return
     print(db().coverage().to_string())
 
 

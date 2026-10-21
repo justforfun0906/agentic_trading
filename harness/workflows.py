@@ -278,6 +278,7 @@ def stock_brief(h: Harness, rows: list[dict], call_id: int, r: dict, signals: di
                  + ("" if docs.count() else "研究報告/新聞庫目前是空的，不必 search_docs。")),
         "stock": r,
         "chips_valuation_revenue": signals,
+        "supply_chain": supply_digest(h, r["code"]),
         "segment_peers": {"n": len(peers), "median_r20": median(x["r20"] for x in peers) if peers else None,
                           "median_r60": median(x["r60"] for x in peers if x.get("r60") is not None) if peers else None,
                           "share_uptrend": sum(x["uptrend"] for x in peers) / len(peers) if peers else None,
@@ -287,6 +288,14 @@ def stock_brief(h: Harness, rows: list[dict], call_id: int, r: dict, signals: di
                                                                  "satellite", "defensive", "cash_range")}
                              if d else None),
     }
+
+
+def supply_digest(h: Harness, code: str) -> dict | None:
+    from .supply_chain import digest
+    d = digest(h.bb, code)
+    if d:
+        d["note"] = "來自年報（MOPS）與價量計算；需要引用時呼叫 supply_chain 工具取得 call id"
+    return d
 
 
 def run_signals(h: Harness, run_id: int, as_of: str, codes: list[str]) -> tuple[dict[str, dict], int]:
