@@ -114,6 +114,11 @@ def _short_names() -> dict[str, str]:
     return {u["code"]: re.sub(r"[-－]?KY\*?$|\*$", "", u["name"]) for u in universe()}
 
 
+def link_party(party: str, names: dict[str, str], self_code: str) -> list[str]:
+    """Universe codes whose short name appears in the party name (the quote may list several companies)."""
+    return [c for c, n in names.items() if c != self_code and len(n) >= 2 and n in party]
+
+
 def verify(profile: SupplyChainProfile, text: str, self_code: str) -> dict:
     """Keep only what the filing supports; link named parties to universe codes."""
     flat = _norm(text)
@@ -122,8 +127,7 @@ def verify(profile: SupplyChainProfile, text: str, self_code: str) -> dict:
     for r in profile.relations:
         if supported(r.quote, flat):
             d = r.model_dump()
-            d["linked_codes"] = [c for c, n in names.items() if c != self_code and len(n) >= 2
-                                 and (n in r.party or n in r.quote)]
+            d["linked_codes"] = link_party(r.party, names, self_code)
             kept.append(d)
         else:
             dropped.append(r.party)
@@ -167,7 +171,9 @@ async def extract_one(h, doc: dict, tier: str = "mid") -> tuple[dict | None, dic
                                         "content": f"格式錯誤：{str(e)[:800]}。請修正後重新呼叫 submit_profile。"}]
             continue
         out = verify(prof, text, code)
+        themes = out["themes"]
         out = to_traditional(out)
+        out["themes"] = themes         # labels from THEMES, kept exact (s2twp would rewrite e.g. 連接器 → 聯結器)
         out.update({"code": code, "source_doc_id": doc["id"], "source_title": full["title"], "source_url": full["url"],
                     "source_published_at": full["published_at"], "extracted_at": iso(),
                     "model": h.llm.model_of(tier)})
@@ -266,7 +272,9 @@ def digest(bb, code: str) -> dict | None:
     if prof:
         p = prof["content"]
         out.update({"summary": p["summary"], "position": p["position"], "themes": p["themes"],
-                    "ai_exposure": p["ai_exposure"], "products": p["products"][:6],
+                    "ai_exposure": p["ai_exposure"],
+                    "ai_exposure_quote_verified": p["verification"]["ai_quote_verified"],
+                    "products": p["products"][:6],
                     "relations": [{k: r[k] for k in ("party", "role", "what", "share_pct", "linked_codes")}
                                   for r in p["relations"][:12]],
                     "brands_mentioned": p["brands_mentioned"], "source": p["source_title"]})
