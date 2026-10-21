@@ -150,6 +150,19 @@ class Blackboard:
     def human_requests(self, status: str | None = "open") -> list[dict]:
         return self._all("SELECT * FROM human_requests WHERE (? IS NULL OR status=?) ORDER BY id", (status, status))
 
+    def get_human_request(self, req_id: int) -> dict | None:
+        rows = self._all("SELECT * FROM human_requests WHERE id=?", (req_id,))
+        return rows[0] if rows else None
+
+    def fulfil_human_request(self, req_id: int, note: str) -> dict:
+        """Mark a request fulfilled and tell the requesting agent where the data is (data only, no opinions)."""
+        req = self.get_human_request(req_id)
+        if req is None:
+            raise KeyError(f"no human request #{req_id}")
+        self.set_human_request(req_id, "fulfilled")
+        self.post_message(req["run_id"], "operator", req["agent"], f"資料已提供（request #{req_id}）", note)
+        return req
+
     def set_human_request(self, req_id: int, status: str = "notified"):
         col = "notified_at=?," if status == "notified" else ""
         params = (iso(), status, req_id) if col else (status, req_id)

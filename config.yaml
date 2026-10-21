@@ -11,6 +11,7 @@ paths:
   sandbox_dir: data/sandbox
   universe: harness/data/universe.csv
   segments: harness/data/segments.yaml
+  dplan_dir: out/dplan      # D-Plan_<team>_<date>.json files (gitignored); the Discord bot posts new ones
 
 llm:
   provider: alibaba

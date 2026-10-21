@@ -1,34 +1,70 @@
-"""Discord bot that relays messages to a raw Qwen model.
+"""Discord front end of the harness: the Concierge agent plus DataPack in / D-Plan out.
 
-Talk to it by @mentioning it in a channel, in a DM, or with `!ask <question>`.
-Commands: `!reset` clears this channel's history, `!model` shows the model in use.
+Run from the repo root with the harness venv:  .venv-linux/bin/python discord_bot/bot.py
+
+- `@bot <question>`, a DM or `!ask <question>`: the Concierge answers from the blackboard (read-only).
+- Attach a DataPack JSON (any message): validated, saved to data/datapacks/, summarised.
+- `!provide <id> [public]` + files or text: answers an agent's data request (stored as data in the doc store).
+- `!upload [public] [tickers...]` + files: adds research reports / data to the doc store.
+- `!status`, `!summary [run_id]`, `!requests`, `!dplan [date]`, `!datapack`, `!here`, `!reset`, `!help`.
+- Background: posts new data requests, finished day0/daily summaries and new D-Plan files to the `!here` channel.
+
+Humans supply data only. Nothing said to the bot reaches the decision agents as an opinion.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
+import re
+import sys
 from collections import defaultdict, deque
 from pathlib import Path
 
 import discord
-from dotenv import load_dotenv
 
-from qwen_client import QwenClient, QwenConfig
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
-load_dotenv(Path(__file__).with_name(".env"))
+from harness import concierge, datapack  # noqa: E402  (loads .env and discord_bot/.env)
+from harness.agent import Harness  # noqa: E402
+from harness.data import docs  # noqa: E402
+from harness.data.ingest import ingest_file  # noqa: E402
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("qwen-bot")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("concierge-bot")
 
 DISCORD_LIMIT = 2000
-HISTORY_TURNS = int(os.environ.get("BOT_HISTORY_TURNS", "10"))
-# Comma-separated Discord user IDs allowed to use the bot; empty = everyone (burns your API credit).
+HISTORY_TURNS = int(os.environ.get("BOT_HISTORY_TURNS", "5"))
+POLL_S = int(os.environ.get("BOT_POLL_SECONDS", "60"))
+# Comma-separated Discord user IDs. Empty = anyone may ask questions, but nobody may upload data.
 ALLOWED_USERS = {int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").split(",") if x.strip()}
+STATE_FILE = ROOT / "data" / "discord_state.json"
+UPLOAD_DIR = ROOT / "data" / "uploads"
+REPORT_SUFFIXES = {".pdf", ".docx", ".pptx", ".html", ".htm"}
 
-intents = discord.Intents.default()
-intents.message_content = True  # also enable "Message Content Intent" in the Developer Portal
-client = discord.Client(intents=intents)
-qwen = QwenClient(QwenConfig.from_env())
-history: dict[int, deque] = defaultdict(lambda: deque(maxlen=HISTORY_TURNS * 2))
+HELP = """**Agent 基金經理人 · 管家**
+- `@我 <問題>`、私訊或 `!ask <問題>`：查詢團隊今天的工作（唯讀，不提供投資意見）
+- 直接附上 **DataPack JSON**：驗證並存檔
+- `!provide <編號> [public]` + 附檔或文字：回覆 Agent 的補充資料請求
+- `!upload [public] [代號...]` + 附檔：新增研究報告或資料
+  （預設 restricted：全文不送進 LLM，只用標題等資訊；確認授權後才加 `public`）
+- `!status` 系統狀態　`!summary [run]` 流程摘要　`!requests` 待補資料
+- `!dplan [日期]` 取得 D-Plan　`!datapack` 最新 DataPack　`!here` 設為通知頻道　`!reset` 清除對話"""
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state: dict):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2))
 
 
 def split_message(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
@@ -50,67 +86,263 @@ def split_message(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
     return chunks or ["（空白回覆）"]
 
 
-@client.event
-async def on_ready():
-    log.info("Logged in as %s (id=%s), model=%s", client.user, client.user.id, qwen.cfg.model)
-
-
-@client.event
-async def on_message(message: discord.Message):
-    if message.author.bot:
-        return
-
-    content = message.content.strip()
-    is_dm = isinstance(message.channel, discord.DMChannel)
-    mentioned = client.user in message.mentions
-
-    if content == "!reset":
-        history.pop(message.channel.id, None)
-        await message.reply("已清除本頻道的對話紀錄。")
-        return
-    if content == "!model":
-        await message.reply(f"model: `{qwen.cfg.model}` @ `{qwen.cfg.base_url}`")
-        return
-
-    if content.startswith("!ask "):
-        prompt = content[len("!ask "):]
-    elif is_dm or mentioned:
-        prompt = content.replace(client.user.mention, "").replace(f"<@!{client.user.id}>", "")
-    else:
-        return
-
-    prompt = prompt.strip()
-    if not prompt:
-        return
-    if ALLOWED_USERS and message.author.id not in ALLOWED_USERS:
-        await message.reply("你沒有使用此機器人的權限。")
-        return
-
-    turns = history[message.channel.id]
-    turns.append({"role": "user", "content": prompt})
-    try:
-        async with message.channel.typing():
-            reply = await qwen.chat(list(turns))
-    except Exception as e:  # surface API errors in Discord instead of failing silently
-        turns.pop()
-        log.exception("Qwen call failed")
-        await message.reply(f"⚠️ Qwen 呼叫失敗：`{type(e).__name__}: {str(e)[:300]}`")
-        return
-
-    turns.append({"role": "assistant", "content": reply.text})
-    log.info("user=%s in=%d out=%d", message.author.id, reply.input_tokens, reply.output_tokens)
-    for i, chunk in enumerate(split_message(reply.text)):
-        if i == 0:
-            await message.reply(chunk)
+async def send(target, text: str, reply_to: discord.Message | None = None, file: discord.File | None = None):
+    chunks = split_message(text)
+    for i, chunk in enumerate(chunks):
+        kw = {"file": file} if file and i == len(chunks) - 1 else {}
+        if i == 0 and reply_to is not None:
+            await reply_to.reply(chunk, **kw)
         else:
-            await message.channel.send(chunk)
+            await target.send(chunk, **kw)
+
+
+def request_text(r: dict) -> str:
+    names = r.get("ticker_names") or {}
+    tickers = ", ".join(f"{t} {names.get(t, '')}".strip() for t in json.loads(r["tickers"] or "[]"))
+    return (f"📥 **補充資料請求 #{r['id']}**（{r['agent']}）\n需要：{r['what']}\n用途：{r['why']}"
+            + (f"\n標的：{tickers}" if tickers else "") + f"\n回覆：`!provide {r['id']}` 並附上檔案或文字")
+
+
+class ConciergeBot(discord.Client):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True  # also enable "Message Content Intent" in the Developer Portal
+        super().__init__(intents=intents)
+        self.h = Harness()
+        self.state = load_state()
+        self.history: dict[int, deque] = defaultdict(lambda: deque(maxlen=HISTORY_TURNS))
+        self.busy = asyncio.Lock()   # one LLM-backed request at a time keeps API use predictable
+        if "last_run_id" not in self.state:   # first start: don't announce old runs
+            r = concierge.latest_workflow_run(self.h)
+            self.state["last_run_id"] = r["id"] if r else 0
+            self.state["dplans"] = [p.name for p in concierge.dplan_files()]
+            save_state(self.state)
+
+    async def setup_hook(self):
+        self.loop.create_task(self.watch())
+
+    async def on_ready(self):
+        log.info("Logged in as %s (id=%s); notify channel=%s; allowed users=%s", self.user, self.user.id,
+                 self.state.get("channel_id"), sorted(ALLOWED_USERS) or "anyone (uploads disabled)")
+
+    # --- background notifications ---------------------------------------------------------------------
+    async def watch(self):
+        await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                await self.notify_once()
+            except Exception:
+                log.exception("notification pass failed")
+            await asyncio.sleep(POLL_S)
+
+    async def notify_once(self):
+        ch_id = self.state.get("channel_id")
+        ch = self.get_channel(ch_id) if ch_id else None
+        if ch is None:
+            return
+        for r in concierge.pending_requests(self.h):
+            if r["status"] != "open":
+                continue
+            await send(ch, request_text(r))
+            self.h.bb.set_human_request(r["id"], "notified")
+        done = self.h.bb._all("SELECT id FROM runs WHERE kind IN ('day0','daily') AND status != 'running' AND id > ? "
+                              "ORDER BY id", (self.state["last_run_id"],))
+        for r in done:
+            async with self.busy:
+                text = await concierge.summarize_run(self.h, r["id"])
+            await send(ch, f"📊 **流程 #{r['id']} 完成**\n{text}")
+            self.state["last_run_id"] = r["id"]
+            save_state(self.state)
+        for p in concierge.dplan_files():
+            if p.name not in self.state.setdefault("dplans", []):
+                await send(ch, f"📄 新的 D-Plan：`{p.name}`（請上傳後台並按「送出」）", file=discord.File(p))
+                self.state["dplans"].append(p.name)
+                save_state(self.state)
+
+    # --- messages -------------------------------------------------------------------------------------
+    async def on_message(self, message: discord.Message):
+        if message.author.bot:
+            return
+        content = message.content.strip()
+        is_dm = isinstance(message.channel, discord.DMChannel)
+        mentioned = self.user in message.mentions
+        cmd, _, rest = content.partition(" ")
+        cmd = cmd.lower()
+
+        json_atts = [a for a in message.attachments if a.filename.lower().endswith(".json")]
+        is_datapack = bool(json_atts) and cmd not in ("!provide", "!upload")
+        if not is_datapack and not cmd.startswith("!") and not (is_dm or mentioned):
+            return
+        if ALLOWED_USERS and message.author.id not in ALLOWED_USERS:
+            await message.reply("你沒有使用此機器人的權限。")
+            return
+
+        try:
+            if is_datapack:
+                if await self.check_uploader(message):
+                    for a in json_atts:
+                        await self.handle_datapack(message, a)
+            elif cmd == "!help":
+                await send(message.channel, HELP, message)
+            elif cmd == "!reset":
+                self.history.pop(message.channel.id, None)
+                await message.reply("已清除本頻道的對話紀錄。")
+            elif cmd == "!here":
+                self.state["channel_id"] = message.channel.id
+                save_state(self.state)
+                await message.reply("之後的通知（補充資料請求、流程摘要、D-Plan）都會發在這裡。")
+            elif cmd == "!status":
+                await send(message.channel, concierge.status_text(self.h), message)
+            elif cmd == "!requests":
+                reqs = concierge.pending_requests(self.h)
+                await send(message.channel, "\n\n".join(map(request_text, reqs)) or "目前沒有待補資料。", message)
+            elif cmd == "!summary":
+                await self.handle_summary(message, rest.strip())
+            elif cmd == "!dplan":
+                await self.handle_dplan(message, rest.strip())
+            elif cmd == "!datapack":
+                dp = datapack.latest()
+                await send(message.channel, concierge.datapack_text(dp, *datapack.validate(dp), "saved") if dp
+                           else "尚未上傳 DataPack。", message)
+            elif cmd == "!provide":
+                await self.handle_provide(message, rest)
+            elif cmd == "!upload":
+                await self.handle_upload(message, rest)
+            elif cmd == "!ask" or is_dm or mentioned:
+                q = rest if cmd == "!ask" else re.sub(rf"<@!?{self.user.id}>", "", content)
+                await self.handle_question(message, q.strip())
+            else:
+                await message.reply("不認得這個指令，`!help` 查看可用指令。")
+        except Exception as e:  # surface errors in Discord instead of failing silently
+            log.exception("command failed: %s", content[:80])
+            await message.reply(f"⚠️ 執行失敗：`{type(e).__name__}: {str(e)[:300]}`")
+
+    async def check_uploader(self, message: discord.Message) -> bool:
+        if not ALLOWED_USERS:
+            await message.reply("上傳資料前，請先在 discord_bot/.env 設定 `ALLOWED_USER_IDS`（避免他人注入資料）。")
+            return False
+        if message.author.id not in ALLOWED_USERS:
+            await message.reply("你沒有上傳資料的權限。")
+            return False
+        return True
+
+    async def handle_question(self, message: discord.Message, q: str):
+        if not q:
+            await send(message.channel, HELP, message)
+            return
+        turns = self.history[message.channel.id]
+        async with self.busy, message.channel.typing():
+            answer = await concierge.ask(self.h, q, list(turns))
+        turns.append({"user": q, "concierge": answer[:800]})
+        await send(message.channel, answer, message)
+
+    async def handle_summary(self, message: discord.Message, arg: str):
+        if arg:
+            run_id = int(arg.lstrip("#"))
+        else:
+            r = concierge.latest_workflow_run(self.h)
+            if r is None:
+                await message.reply("還沒有任何 day0/daily 流程紀錄。")
+                return
+            run_id = r["id"]
+        async with self.busy, message.channel.typing():
+            text = await concierge.summarize_run(self.h, run_id)
+        await send(message.channel, f"📊 **流程 #{run_id}**\n{text}", message)
+
+    async def handle_dplan(self, message: discord.Message, date: str):
+        files = [p for p in concierge.dplan_files() if not date or date in p.name]
+        if not files:
+            await message.reply("還沒有 D-Plan 檔案" + (f"（{date}）" if date else "") + "。")
+            return
+        await message.reply(f"`{files[-1].name}`（請上傳後台並按「送出」）", file=discord.File(files[-1]))
+
+    async def handle_datapack(self, message: discord.Message, att: discord.Attachment):
+        try:
+            dp = json.loads(await att.read())
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            await message.reply(f"❌ `{att.filename}` 不是有效的 JSON：{e}")
+            return
+        errors, warnings = datapack.validate(dp)
+        saved = None
+        if not errors:
+            p = datapack.save(dp)
+            self.h.bb.put_artifact(None, "operator", "datapack", dp["trade_date"],
+                                   {"file": str(p), "summary": datapack.summary(dp),
+                                    "warnings": warnings})
+            saved = p.name
+        await send(message.channel, concierge.datapack_text(dp, errors, warnings, saved), message)
+
+    async def _store_files(self, message: discord.Message, folder: str, *, title: str, tickers: list[str],
+                           restricted: bool, fields: dict) -> list[str]:
+        out = []
+        dest = UPLOAD_DIR / folder
+        dest.mkdir(parents=True, exist_ok=True)
+        for a in message.attachments:
+            p = dest / Path(a.filename).name
+            await a.save(p)
+            kind = "report" if p.suffix.lower() in REPORT_SUFFIXES else "data"
+            try:
+                doc_id, n = await asyncio.to_thread(
+                    ingest_file, p, kind=kind, title=f"{title} · {p.name}", publisher="operator upload",
+                    tickers=tickers, restricted=restricted, fields=fields)
+            except Exception as e:
+                out.append(f"❌ {p.name}：{e}")
+                continue
+            out.append(f"✅ {p.name} → doc #{doc_id}（{n:,} 字）" if doc_id else f"↩️ {p.name}：內容已存在，略過")
+        return out
+
+    async def handle_provide(self, message: discord.Message, rest: str):
+        if not await self.check_uploader(message):
+            return
+        m = re.match(r"#?(\d+)\s*(public)?\s*(.*)", rest.strip(), re.S)
+        if not m:
+            await message.reply("用法：`!provide <編號> [public]`，再附上檔案或在後面貼上文字。")
+            return
+        req_id, public, text = int(m.group(1)), bool(m.group(2)), m.group(3).strip()
+        req = self.h.bb.get_human_request(req_id)
+        if req is None:
+            await message.reply(f"找不到請求 #{req_id}。")
+            return
+        if not message.attachments and not text:
+            await message.reply("請附上檔案，或在指令後面貼上資料內容。")
+            return
+        tickers = json.loads(req["tickers"] or "[]")
+        fields = {"request_id": req_id}
+        lines = await self._store_files(message, f"req{req_id}", title=req["what"][:80], tickers=tickers,
+                                        restricted=not public, fields=fields)
+        if text:
+            doc_id = docs.add_doc("data", f"{req['what'][:80]} · 文字回覆", text, "operator upload", "human_upload",
+                                  f"discord:{message.id}", message.created_at.isoformat(), tickers,
+                                  fields={**fields, "restricted": not public})
+            lines.append(f"✅ 文字 → doc #{doc_id}" if doc_id else "↩️ 文字內容已存在，略過")
+        ids = re.findall(r"doc #(\d+)", "\n".join(lines))
+        if ids:
+            self.h.bb.fulfil_human_request(req_id, f"使用者已上傳資料：doc {', '.join(ids)}（用 read_doc 讀取"
+                                           + ("" if public else "；restricted，只能看到 metadata") + "）。")
+            lines.append(f"已通知 {req['agent']}，請求 #{req_id} 標記為完成。")
+        await send(message.channel, "\n".join(lines), message)
+
+    async def handle_upload(self, message: discord.Message, rest: str):
+        if not await self.check_uploader(message):
+            return
+        if not message.attachments:
+            await message.reply("用法：`!upload [public] [代號...]` 並附上檔案。")
+            return
+        words = rest.split()
+        public = "public" in words
+        tickers = [w for w in words if re.fullmatch(r"\d{4}", w)]
+        lines = await self._store_files(message, "general", title="使用者上傳", tickers=tickers,
+                                        restricted=not public, fields={})
+        await send(message.channel, "\n".join(lines), message)
 
 
 def main():
     token = os.environ.get("DISCORD_TOKEN", "").strip()
     if not token:
         raise SystemExit("DISCORD_TOKEN is not set (see discord_bot/.env.example)")
-    client.run(token, log_handler=None)
+    if not ALLOWED_USERS:
+        log.warning("ALLOWED_USER_IDS is empty: anyone can ask questions and uploads are disabled")
+    ConciergeBot().run(token, log_handler=None)
 
 
 if __name__ == "__main__":

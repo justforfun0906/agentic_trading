@@ -91,6 +91,46 @@ async def request_human_data(ctx: ToolContext, a: HumanDataArgs):
     return {"request_id": rid, "status": "queued for the Discord concierge"}
 
 
+class RunsArgs(BaseModel):
+    limit: int = Field(10, le=50)
+    run_id: int | None = Field(None, description="Show this run's agents (status, tokens, task) instead")
+    agent_run_id: int | None = Field(None, description="Show one agent run's full task and final result")
+
+
+@core_tool("list_runs", "Recent workflow runs (day0/daily/adhoc) with status and time, one run's agent runs, or one "
+           "agent run's final result.", RunsArgs)
+async def list_runs(ctx: ToolContext, a: RunsArgs):
+    bb = ctx.harness.bb
+    if a.agent_run_id is not None:
+        rows = bb._all("SELECT id, run_id, agent, task, status, result, started_at, ended_at FROM agent_runs "
+                       "WHERE id=?", (a.agent_run_id,))
+        if not rows:
+            raise KeyError(f"no agent run {a.agent_run_id}")
+        r = rows[0]
+        r["result"] = json.loads(r["result"]) if r["result"] else None
+        return r
+    if a.run_id is not None:
+        run = bb.get_run(a.run_id)
+        if run is None:
+            raise KeyError(f"no run {a.run_id}")
+        return {"run": run, "agents": bb.agent_runs(a.run_id),
+                "artifacts": bb.list_artifacts(run_id=a.run_id, limit=300)}
+    return [{k: r[k] for k in ("id", "kind", "as_of", "status", "started_at", "ended_at", "code_version")}
+            for r in bb.recent_runs(a.limit)]
+
+
+class HumanReqArgs(BaseModel):
+    status: Literal["pending", "fulfilled", "all"] = Field("pending", description="pending = not yet answered")
+
+
+@core_tool("list_human_requests", "Data requests colleagues made to the human operator.", HumanReqArgs)
+async def list_human_requests(ctx: ToolContext, a: HumanReqArgs):
+    from .concierge import pending_requests
+    if a.status == "pending":
+        return pending_requests(ctx.harness)
+    return ctx.harness.bb.human_requests(None if a.status == "all" else a.status)
+
+
 # ======================================= artifacts =====================================================
 
 class WriteArtifactArgs(BaseModel):
@@ -225,7 +265,7 @@ async def sql_query(ctx: ToolContext, a: SqlArgs):
 class SearchDocsArgs(BaseModel):
     query: str | None = Field(None, description="Keywords (Chinese or English), space separated = OR")
     ticker: str | None = None
-    kind: Literal["report", "news"] | None = None
+    kind: Literal["report", "news", "data"] | None = None
     since: str | None = Field(None, description="ISO date, e.g. 2026-10-01")
     limit: int = Field(20, le=100)
 
@@ -252,7 +292,7 @@ async def read_doc(ctx: ToolContext, a: ReadDocArgs):
     if d is None:
         raise KeyError(f"no doc {a.doc_id}")
     text = d.pop("content") or ""
-    d["content"] = text[a.offset:a.offset + a.length]
+    d["content"] = docs.RESTRICTED_NOTE if docs.is_restricted(d) else text[a.offset:a.offset + a.length]
     d["content_total_chars"] = len(text)
     return ToolOutput(d, [{"kind": "doc", "doc_id": a.doc_id, "authority": d["authority"], "url": d["url"],
                            "published_at": d["published_at"], "archive_url": d["archive_url"]}])

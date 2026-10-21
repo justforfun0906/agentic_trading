@@ -11,5 +11,5 @@ out/
 journal/
 *.sqlite
 .DS_Store
-data/
+/data/
 logs/

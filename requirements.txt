@@ -1,5 +1,5 @@
 # document conversion
-pymupdf4llm
+pymupdf4llm<2            # 2.0 is an empty shim; the code moved into pymupdf-2.x
 markitdown[docx]
 # harness
 openai>=1.40
@@ -16,3 +16,4 @@ fugle-marketdata>=2.0
 yfinance>=0.2.40
 requests>=2.31
 pytest>=8.0
+discord.py==2.7.1

@@ -73,7 +73,22 @@ def search(query: str | None, ticker: str | None, kind: str | None, since: str |
         f"substr(d.content, 1, 300) AS preview FROM docs d WHERE {' AND '.join(where)} "
         f"ORDER BY d.published_at DESC LIMIT ?", (*params, limit)).fetchall()
     con.close()
-    return [dict(r) for r in rows]
+    out = [dict(r) for r in rows]
+    for r in out:
+        if is_restricted(r):
+            r["preview"] = RESTRICTED_NOTE
+    return out
+
+
+# Copyrighted material (e.g. broker reports) stays local: agents see metadata and extracted `fields`, not the text,
+# until the licensing terms allow sending it to the LLM API (CLAUDE.md).
+RESTRICTED_NOTE = "(restricted: full text is not sent to the LLM; use the metadata and extracted fields)"
+
+
+def is_restricted(doc: dict) -> bool:
+    f = doc.get("fields")
+    f = json.loads(f) if isinstance(f, str) else (f or {})
+    return bool(f.get("restricted"))
 
 
 def count() -> int:

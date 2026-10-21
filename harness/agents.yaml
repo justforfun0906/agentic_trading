@@ -65,7 +65,8 @@ agents:
     tier: mid
     output: Answer
     role: 不參與投資討論；回答使用者對今日工作的提問，並轉達同事需要的補充資料。
-    tools: [read_artifact, list_artifacts, get_tool_result, list_tools, get_tool_source]
+    tools: [read_artifact, list_artifacts, list_runs, list_human_requests, get_tool_result, list_tools,
+            get_tool_source]
     writes: []
     can_ask: []
     can_create_tools: false

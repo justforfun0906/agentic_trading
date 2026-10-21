@@ -157,14 +157,26 @@ Run 10-24/25 on data through the 10-23 close. Submit after 10-25 19:30 for trade
 - **Journal:** each decision and its next-day outcome are stored. The Trader sees the last 5 days.
 
 ## 7. Discord Concierge
-- Commands: `!today` (what each agent did), `!holdings`, `!thesis <ticker>`, `!direction`, `!tools` (new Quant
-  tools), `!log <run>`.
-- Pushes:
-  - run status and errors;
-  - `request_human_data` requests ("please find <report> on <ticker>");
-  - the finished D-Plan as a file plus a one-screen summary, for manual upload + 送出.
-- Inbound: files the user drops in the channel (DataPack, report PDFs) go to the inbox, and the upload is logged.
-  User text is answered by the Concierge only and **never forwarded** to decision agents.
+Built: `discord_bot/bot.py` (front end) + `harness/concierge.py` + `harness/datapack.py` + `harness/data/ingest.py`.
+Runs with `.venv-linux` from the repo root; state in `data/discord_state.json`.
+- Questions (`@bot`, DM, `!ask`): one Concierge agent run per question (kind `concierge`), read-only tools
+  (`list_runs`, `list_artifacts`/`read_artifact`, `list_human_requests`, tool listings). It refuses requests to
+  change holdings or pass on opinions.
+- Commands: `!status`, `!summary [run]`, `!requests`, `!dplan [date]`, `!datapack`, `!here` (notification
+  channel), `!reset`, `!help`.
+- Pushes, polled every 60 s to the `!here` channel:
+  - new `request_human_data` requests (marked `notified`);
+  - a Concierge summary of every finished day0/daily run;
+  - new `out/dplan/D-Plan_*.json` files, attached, for manual upload + 送出.
+- Inbound (only from `ALLOWED_USER_IDS`; uploads are refused while it is empty):
+  - a DataPack JSON attached to any message is validated against spec v4.3, saved to `data/datapacks/`, and
+    recorded as artifact `datapack/<trade_date>`;
+  - `!provide <id> [public]` + files/text answers a data request: stored in the doc store, the request is marked
+    `fulfilled`, and the requesting agent gets a message with the doc ids;
+  - `!upload [public] [tickers]` + files adds reports/data to the doc store.
+  - Uploads are **restricted by default**: agents see metadata and extracted fields but not the text, which never
+    goes to the LLM API, until `public` is given (CLAUDE.md: reports are copyrighted).
+- User text is answered by the Concierge only and **never forwarded** to decision agents.
 
 ## 8. Risks of this design and controls
 
@@ -185,7 +197,7 @@ Run 10-24/25 on data through the 10-23 close. Submit after 10-25 19:30 for trade
 | 10-20/21 | Agent runtime (Qwen function-calling loop, budgets, logging), blackboard, tool registry. DB + fetchers (TWSE/TPEx daily, 1y daily backfill, yfinance 60m test, US list). Director → **ETF strategy doc** (window opens 10-21) |
 | 10-22 | Quant with the fixed indicator pack + `ask_quant` (self-development behind a flag). Bull/Bear. Trader + thesis schema |
 | 10-23 | Compliance, order calc, D-Plan assembler, validator (passes TEAM_042, catches TEAM_043), no-trade fallback |
-| 10-24 | Full Day-0 dry run on 10-23 data; Concierge on Discord |
+| 10-24 | Full Day-0 dry run on 10-23 data. (Concierge on Discord: done 10-21) |
 | 10-25 | Final Day-0 run → submit after 19:30 |
 | 10-26 | **Sentinel v1 (rule triggers + no-trade path) must work for the 10-27 submission** |
 | Week 1 | Quant self-development on; Run B; Director weekly; Sentinel text monitors |
