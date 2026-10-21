@@ -52,7 +52,7 @@ HELP = """**Agent 基金經理人 · 管家**
 - `!upload [public] [代號...]` + 附檔：新增研究報告或資料
   （預設 restricted：全文不送進 LLM，只用標題等資訊；確認授權後才加 `public`）
 - `!status` 系統狀態　`!summary [run]` 流程摘要　`!requests` 待補資料
-- `!dplan [日期]` 取得 D-Plan　`!strategy` 策略說明文件 PDF　`!datapack` 最新 DataPack　`!bloomberg` Bloomberg 範本　`!here` 設為通知頻道　`!reset` 清除對話"""
+- `!dplan [日期]` 取得 D-Plan　`!strategy` 策略說明文件 PDF　`!datapack` 最新 DataPack　`!bloomberg` / `!cmoney` 資料範本　`!here` 設為通知頻道　`!reset` 清除對話"""
 
 
 def load_state() -> dict:
@@ -213,6 +213,11 @@ class ConciergeBot(discord.Client):
                     await message.reply(f"`{files[-1].name}`（請到後台「文件繳交」上傳）", file=discord.File(files[-1]))
                 else:
                     await message.reply("還沒有 ETF 投資策略說明文件。")
+            elif cmd == "!cmoney":
+                from harness import cmoney
+                p = await asyncio.to_thread(cmoney.build_template)
+                await message.reply("CMoney 法人預估範本：照「說明」工作表整理後，用 `!upload` 傳回（檔名 cmoney_ 開頭）。"
+                                    "格式差太多就直接傳原始匯出檔，檔名用 cmoney_raw_ 開頭。", file=discord.File(p))
             elif cmd == "!bloomberg":
                 from harness import bloomberg
                 p = await asyncio.to_thread(bloomberg.build_template)
@@ -349,16 +354,37 @@ class ConciergeBot(discord.Client):
         words = rest.split()
         public = "public" in words
         tickers = [w for w in words if re.fullmatch(r"\d{4}", w)]
-        bbg = [a for a in message.attachments if a.filename.lower().startswith("bloomberg_")
-               and a.filename.lower().endswith(".xlsx")]
+        low = lambda a: a.filename.lower()
+        bbg = [a for a in message.attachments if low(a).startswith("bloomberg_") and low(a).endswith(".xlsx")]
+        cm = [a for a in message.attachments if low(a).startswith("cmoney_") and low(a).endswith((".xlsx", ".csv"))]
         lines = []
         for a in bbg:
             lines.append(await self.handle_bloomberg(a))
-        message.attachments = [a for a in message.attachments if a not in bbg]
+        for a in cm:
+            lines.append(await self.handle_cmoney(a))
+        message.attachments = [a for a in message.attachments if a not in bbg and a not in cm]
         if message.attachments:
             lines += await self._store_files(message, "general", title="使用者上傳", tickers=tickers,
                                              restricted=not public, fields={})
         await send(message.channel, "\n".join(lines), message)
+
+    async def handle_cmoney(self, att: discord.Attachment) -> str:
+        from harness import cmoney
+        dest = UPLOAD_DIR / "cmoney" / Path(att.filename).name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        await att.save(dest)
+        if att.filename.lower().startswith("cmoney_raw_"):
+            return (f"📦 {att.filename} 已存檔（原始匯出，尚未匯入）。我需要依它的格式寫轉換程式，"
+                    f"請告訴開發者檔案已上傳：{dest.relative_to(ROOT)}")
+        try:
+            rep = await asyncio.to_thread(cmoney.import_file, dest)
+        except Exception as e:
+            return f"❌ {att.filename} 匯入失敗：{type(e).__name__}: {str(e)[:200]}"
+        out = (f"✅ {att.filename}：寫入 {rep['rows_written']} 筆，{rep['stocks']} 檔，預估日期 {rep['first']} → "
+               f"{rep['last']}")
+        if rep["n_problems"]:
+            out += f"\n⚠️ {rep['n_problems']} 列看不懂，例如：" + "；".join(rep["problems"][:3])
+        return out + "\n（授權確認前，這些數字只存不給 Agent 使用）"
 
     async def handle_bloomberg(self, att: discord.Attachment) -> str:
         from harness import bloomberg

@@ -258,7 +258,7 @@ async def get_bars(ctx: ToolContext, a: BarsArgs):
 
 
 class SeriesArgs(BaseModel):
-    dataset: Literal["inst", "valuation", "revenue", "tx_day", "tx_night", "consensus", "us_capex"] = Field(
+    dataset: Literal["inst", "valuation", "revenue", "tx_day", "tx_night", "consensus", "us_capex", "estimates"] = Field(
         description="inst = 三大法人買賣超 (shares); valuation = PER/PBR/yield; revenue = monthly revenue; "
                     "tx_day / tx_night = TAIEX futures near month, regular / night session; consensus / us_capex = "
                     "analyst estimates (Bloomberg, only if licensed)")
@@ -369,6 +369,22 @@ async def theme_members(ctx: ToolContext, a: ThemeArgs):
             rows.append({"code": art["key"], "name": names.get(art["key"]), "ai_exposure": p["ai_exposure"],
                          "themes": p["themes"], "summary": p["summary"][:80]})
     return {"theme": a.theme, "brand": a.brand, "n": len(rows), "members": rows}
+
+
+class RevisionArgs(BaseModel):
+    symbols: list[str] = Field(description="TW codes")
+
+
+@core_tool("estimate_revisions", "Institutional estimate revisions per stock (CMoney uploads): EPS consensus for this "
+           "and next year now vs 1/3/6/12 months ago, consecutive months of up (+) or down (−) revisions, the next "
+           "unreported month's revenue estimate and its 1-month change, and the last 6 monthly revenue surprises "
+           "(MOPS actual vs the last estimate before release).", RevisionArgs)
+async def estimate_revisions(ctx: ToolContext, a: RevisionArgs):
+    from .cmoney import revisions
+    df = await asyncio.to_thread(revisions, _sdk(ctx), a.symbols)
+    if len(df.columns) <= 1:
+        raise LookupError("no estimates available (none uploaded yet, or licensing.cmoney_to_llm is false)")
+    return ToolOutput(_df(df, 150), [{"kind": "estimates", "symbols": a.symbols, "source": "cmoney"}])
 
 
 class SqlArgs(BaseModel):

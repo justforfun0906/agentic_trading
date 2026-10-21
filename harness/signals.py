@@ -68,6 +68,11 @@ def snapshot(sdk: SDK, codes: list[str]) -> pd.DataFrame:
                         yoy3.append(r.iloc[-1 - k] / py - 1)
             if len(yoy3) == 3:
                 out[c]["revenue_yoy_3m_avg_pct"] = round(sum(yoy3) / 3 * 100, 1)
+    from .cmoney import revisions
+    rv = revisions(sdk, codes)      # empty unless estimates are uploaded and licensed
+    for r in rv.to_dict("records"):
+        out[r["code"]].update({k: v for k, v in r.items() if k != "code" and v is not None
+                               and (not isinstance(v, float) or pd.notna(v))})
     held = sdk.etf_holdings()
     if not held.empty:
         for c in codes:

@@ -76,3 +76,4 @@ screen:                     # uptrend screen (harness/screen.py): decides who ge
 
 licensing:                  # data whose terms are unconfirmed stays out of agent tools (and so out of the LLM API)
   bloomberg_to_llm: false   # set true only after confirming the Bloomberg license allows it
+  cmoney_to_llm: false      # same for CMoney exports

@@ -33,9 +33,10 @@ class SDK:
         self._con = None
         try:
             from .config import settings
-            self.bloomberg_allowed = bool(settings().get("licensing", {}).get("bloomberg_to_llm", False))
+            lic = settings().get("licensing", {})
         except Exception:
-            self.bloomberg_allowed = False
+            lic = {}
+        self.blocked_sources = {src for src in ("bloomberg", "cmoney") if not lic.get(f"{src}_to_llm", False)}
 
     # --- low level --------------------------------------------------------------------------------------
     def con(self) -> duckdb.DuckDBPyConnection:
@@ -115,11 +116,13 @@ class SDK:
         dataset: inst (三大法人買賣超, shares: foreign_net/trust_net/dealer_net/total_net), valuation (per/pbr/
         dividend_yield), revenue (monthly; date = first day of the month: revenue in NT$, and from MOPS yoy_pct/
         mom_pct/ytd_yoy_pct), tx_day / tx_night (TAIEX futures near month; tx_night dated by the morning it ends),
-        consensus / us_capex (Bloomberg uploads; only when config licensing.bloomberg_to_llm is true)."""
+        consensus / us_capex (Bloomberg uploads), estimates (CMoney uploads: field = metric:period:broker);
+        vendor rows only when config licensing.<vendor>_to_llm is true."""
         sql = "SELECT symbol, date, field, value, source FROM stock_daily WHERE dataset = ? AND avail_at <= ? "
         params: list = [dataset, self.as_of.to_pydatetime()]
-        if not self.bloomberg_allowed:      # licence not confirmed: Bloomberg rows never reach agents
-            sql += "AND source <> 'bloomberg' "
+        if self.blocked_sources:            # licence not confirmed: these vendors' rows never reach agents
+            sql += "AND source NOT IN (SELECT unnest(?)) "
+            params.append(sorted(self.blocked_sources))
         if symbols:
             sql += "AND symbol IN (SELECT unnest(?)) "
             params.append([str(x) for x in symbols])
