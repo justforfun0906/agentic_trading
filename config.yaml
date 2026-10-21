@@ -1,6 +1,6 @@
 # Harness configuration. Changing anything here that affects decisions = new code_version.
 
-team_id: TEAM_XXX          # TODO: fill in once assigned
+team_id: TEAM_11980
 timezone: "+08:00"
 
 paths:
