@@ -258,9 +258,10 @@ async def get_bars(ctx: ToolContext, a: BarsArgs):
 
 
 class SeriesArgs(BaseModel):
-    dataset: Literal["inst", "valuation", "revenue", "tx_day", "tx_night"] = Field(
+    dataset: Literal["inst", "valuation", "revenue", "tx_day", "tx_night", "consensus", "us_capex"] = Field(
         description="inst = 三大法人買賣超 (shares); valuation = PER/PBR/yield; revenue = monthly revenue; "
-                    "tx_day / tx_night = TAIEX futures near month, regular / night session")
+                    "tx_day / tx_night = TAIEX futures near month, regular / night session; consensus / us_capex = "
+                    "analyst estimates (Bloomberg, only if licensed)")
     symbols: list[str] = Field(default_factory=list, description="TW codes; ['TX'] for futures; empty = all")
     fields: list[str] = Field(default_factory=list, description="e.g. ['foreign_net'], ['per'], ['revenue']")
     last_n_dates: int = Field(20, le=500)

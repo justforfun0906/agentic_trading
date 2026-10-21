@@ -52,7 +52,7 @@ HELP = """**Agent 基金經理人 · 管家**
 - `!upload [public] [代號...]` + 附檔：新增研究報告或資料
   （預設 restricted：全文不送進 LLM，只用標題等資訊；確認授權後才加 `public`）
 - `!status` 系統狀態　`!summary [run]` 流程摘要　`!requests` 待補資料
-- `!dplan [日期]` 取得 D-Plan　`!strategy` 策略說明文件 PDF　`!datapack` 最新 DataPack　`!here` 設為通知頻道　`!reset` 清除對話"""
+- `!dplan [日期]` 取得 D-Plan　`!strategy` 策略說明文件 PDF　`!datapack` 最新 DataPack　`!bloomberg` Bloomberg 範本　`!here` 設為通知頻道　`!reset` 清除對話"""
 
 
 def load_state() -> dict:
@@ -213,6 +213,11 @@ class ConciergeBot(discord.Client):
                     await message.reply(f"`{files[-1].name}`（請到後台「文件繳交」上傳）", file=discord.File(files[-1]))
                 else:
                     await message.reply("還沒有 ETF 投資策略說明文件。")
+            elif cmd == "!bloomberg":
+                from harness import bloomberg
+                p = await asyncio.to_thread(bloomberg.build_template)
+                await message.reply("Bloomberg 範本：用裝了 Bloomberg 外掛的 Excel 打開，照「說明」工作表操作，"
+                                    "完成後用 `!upload` 傳回來。", file=discord.File(p))
             elif cmd == "!datapack":
                 dp = datapack.latest()
                 await send(message.channel, concierge.datapack_text(dp, *datapack.validate(dp), "saved") if dp
@@ -344,9 +349,30 @@ class ConciergeBot(discord.Client):
         words = rest.split()
         public = "public" in words
         tickers = [w for w in words if re.fullmatch(r"\d{4}", w)]
-        lines = await self._store_files(message, "general", title="使用者上傳", tickers=tickers,
-                                        restricted=not public, fields={})
+        bbg = [a for a in message.attachments if a.filename.lower().startswith("bloomberg_")
+               and a.filename.lower().endswith(".xlsx")]
+        lines = []
+        for a in bbg:
+            lines.append(await self.handle_bloomberg(a))
+        message.attachments = [a for a in message.attachments if a not in bbg]
+        if message.attachments:
+            lines += await self._store_files(message, "general", title="使用者上傳", tickers=tickers,
+                                             restricted=not public, fields={})
         await send(message.channel, "\n".join(lines), message)
+
+    async def handle_bloomberg(self, att: discord.Attachment) -> str:
+        from harness import bloomberg
+        dest = UPLOAD_DIR / "bloomberg" / Path(att.filename).name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        await att.save(dest)
+        try:
+            rep = await asyncio.to_thread(bloomberg.import_workbook, dest)
+        except Exception as e:
+            return f"❌ {att.filename} 匯入失敗：{type(e).__name__}: {str(e)[:200]}（資料庫忙碌時請稍後再傳一次）"
+        out = (f"✅ {att.filename}：寫入 {rep['rows_written']} 筆（TW {rep['sheets'].get('TW', 0)}、US "
+               f"{rep['sheets'].get('US', 0)}）；供應鏈工作表 {sum(1 for v in rep['splc_cells'].values() if v > 1)} 張有資料")
+        out += "".join(f"\n⚠️ {p}" for p in rep["problems"])
+        return out + "\n（授權確認前，這些數字只存不給 Agent 使用）"
 
 
 def main():

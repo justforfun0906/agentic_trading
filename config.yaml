@@ -73,3 +73,6 @@ screen:                     # uptrend screen (harness/screen.py): decides who ge
   ai_segments_exclude: [ballast_financials, ballast_telecom_staples, off_theme]
   defensive_segments: [ballast_financials, ballast_telecom_staples]
   core_exempt: ["2330", "2454", "2317", "2382", "3711"]   # always analysed, uptrend or not
+
+licensing:                  # data whose terms are unconfirmed stays out of agent tools (and so out of the LLM API)
+  bloomberg_to_llm: false   # set true only after confirming the Bloomberg license allows it
