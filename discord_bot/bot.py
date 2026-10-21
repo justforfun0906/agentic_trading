@@ -96,6 +96,16 @@ async def send(target, text: str, reply_to: discord.Message | None = None, file:
             await target.send(chunk, **kw)
 
 
+PRELIM_START = "2026-10-26"   # first contest trade date; earlier D-Plans are dry runs
+
+
+def dplan_note(name: str) -> str:
+    m = re.search(r"_(\d{4}-\d{2}-\d{2})\.json$", name)
+    if m and m.group(1) < PRELIM_START:
+        return f"（交易日 {m.group(1)} 早於初賽首日 {PRELIM_START}：這是演練，**不需要上傳**）"
+    return "（請在 T-1 19:30 ~ T 08:55 上傳後台並按「送出」）"
+
+
 def request_text(r: dict) -> str:
     names = r.get("ticker_names") or {}
     tickers = ", ".join(f"{t} {names.get(t, '')}".strip() for t in json.loads(r["tickers"] or "[]"))
@@ -156,7 +166,7 @@ class ConciergeBot(discord.Client):
             save_state(self.state)
         for p in concierge.dplan_files():
             if p.name not in self.state.setdefault("dplans", []):
-                await send(ch, f"📄 新的 D-Plan：`{p.name}`（請上傳後台並按「送出」）", file=discord.File(p))
+                await send(ch, f"📄 新的 D-Plan：`{p.name}`{dplan_note(p.name)}", file=discord.File(p))
                 self.state["dplans"].append(p.name)
                 save_state(self.state)
         for p in concierge.strategy_files():
@@ -277,7 +287,7 @@ class ConciergeBot(discord.Client):
         if not files:
             await message.reply("還沒有 D-Plan 檔案" + (f"（{date}）" if date else "") + "。")
             return
-        await message.reply(f"`{files[-1].name}`（請上傳後台並按「送出」）", file=discord.File(files[-1]))
+        await message.reply(f"`{files[-1].name}`{dplan_note(files[-1].name)}", file=discord.File(files[-1]))
 
     async def handle_datapack(self, message: discord.Message, att: discord.Attachment):
         try:

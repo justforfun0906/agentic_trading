@@ -88,7 +88,7 @@ class LLM:
                     openai.InternalServerError) as e:
                 if attempt >= self.cfg.get("max_retries", 3):
                     raise
-                wait = 2 ** attempt * 3
+                wait = min(2 ** attempt * 3, 60)
                 log.warning("LLM %s failed (%s), retry in %ss", t["model"], type(e).__name__, wait)
                 await asyncio.sleep(wait)
 

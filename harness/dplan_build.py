@@ -95,7 +95,20 @@ def _clip(s: str | None, n: int) -> str | None:
     if s is None:
         return None
     s = s.strip()
+    if not s:
+        return None            # the guide: no counter-evidence → null, not ""
     return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _cite(text: str | None, obs_id: dict[str, str]) -> str | None:
+    """Agents cite fact keys (stk:2330); readers of the D-Plan see observation ids (O5) instead."""
+    if not text:
+        return text
+    import re
+    keys = sorted(obs_id, key=len, reverse=True)
+    for k in keys:
+        text = text.replace(k, obs_id[k])
+    return re.sub(r"\b(?:stk|chip|seg|mkt):[\w^=.\-]+", "", text).replace("（）", "").replace("()", "")
 
 
 def assemble(book: Book, fb: FactBook, narrative: dict, decisions: list[dict], unchanged: list[str],
@@ -146,6 +159,10 @@ def assemble(book: Book, fb: FactBook, narrative: dict, decisions: list[dict], u
     lo, hi = max(0.0, min(cash_range[0], ca - 0.01)), min(0.25, max(cash_range[1], ca + 0.01))
     if (lo, hi) != tuple(cash_range):
         notes.append(f"cash range {list(cash_range)} widened to [{lo:.4f}, {hi:.4f}] to contain projected {ca:.2%}")
+    for x in inferences:
+        for f in ("logic", "conclusion", "counter_evidence"):
+            x[f] = _cite(x[f], obs_id)
+    mv_logic, mv_counter = _cite(mv_in["logic"], obs_id), _cite(mv_in.get("counter_evidence"), obs_id)
     plan = {
         "schema_version": "4.3", "doc_type": "D-Plan", "team_id": book.team_id, "trade_date": book.trade_date,
         "sources": [{"source_id": sid, "authority": fb.sources[k].authority, "url": fb.sources[k].url,
@@ -154,10 +171,10 @@ def assemble(book: Book, fb: FactBook, narrative: dict, decisions: list[dict], u
         "observations": [{"obs_id": oid, "source_ref": [src_id[s] for s in fb.facts[k].sources],
                           "topic": fb.facts[k].topic, "statement": _clip(fb.facts[k].statement, 500),
                           "values": fb.facts[k].values} for k, oid in obs_id.items()],
-        "market_view": {"basis_refs": basis, "logic": _clip(mv_in["logic"], 1000), "regime": mv_in["regime"],
+        "market_view": {"basis_refs": basis, "logic": _clip(mv_logic, 1000), "regime": mv_in["regime"],
                         "stance": mv_in["stance"],
                         "posture": {"net_exposure_intent": posture, "target_cash_pct_range": [round(lo, 4), round(hi, 4)]},
-                        "counter_evidence": _clip(mv_in.get("counter_evidence"), 500)},
+                        "counter_evidence": _clip(mv_counter, 500)},
         "inferences": inferences, "decisions": dec_out, "no_trade_decisions": nt_out, "orders": orders,
         "agent_metadata": meta,
     }

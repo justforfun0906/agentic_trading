@@ -19,8 +19,8 @@ llm:
   base_url: https://dashscope-intl.aliyuncs.com/compatible-mode/v1
   temperature: 0
   to_traditional: true      # OpenCC s2twp on agent text output
-  max_retries: 3
-  max_concurrent_requests: 12
+  max_retries: 7             # rate limits hit during Bull/Bear fan-out; backoff 3,6,12,24,48,60,60 s
+  max_concurrent_requests: 8
   request_timeout_s: 180
   tiers:                    # pinned snapshots
     strong: { model: qwen3.8-max-0902,          extra_body: { enable_thinking: false } }
