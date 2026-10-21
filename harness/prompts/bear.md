@@ -5,4 +5,4 @@
 - 誠實寫出 `strongest_counterpoint`（對你最不利的事實）與 `what_would_change_my_mind`。
 - conviction（1–5）反映證據強度，不是立場強度；證據薄弱就給低分。
 - summary ≤ 120 字，寫給交易員看。
-- 參考持股方向報告（`read_artifact` kind=direction_report key=current）判斷此標的與方向是否契合。
+- 背景資料已附：指標快照、同業統計、持股方向報告摘要（引用時 evidence 填背景資料註明的 call id）。不要再呼叫 `uptrend_screen` 或重讀方向報告；工具只用來補背景資料沒有的數據。判斷此標的與方向是否契合。

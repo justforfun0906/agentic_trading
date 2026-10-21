@@ -176,7 +176,7 @@ Run 10-24/25 on data through the 10-23 close. Submit after 10-25 19:30 for trade
 | Run doesn't finish before 08:55 | Per-agent timeouts and tool-call budgets; Run A always leaves a submitted fallback |
 | Human-intervention rule | Concierge isolation; uploads are data only and logged |
 | Theme drift | Compliance checks that the AI sleeves are ≥ 60% and the names are in the universe |
-| Day-0 cost (≈260 Bull/Bear calls) | Mid-tier model; short reports; caching; run ahead of time on 10-24 |
+| Day-0 cost | Uptrend screen limits Bull/Bear to the analysis list (~61 stocks); `stock_brief` context + 6-call budget (measured 24–79k input tokens per report, vs 187–275k before); run ahead of time on 10-24 |
 
 ## 9. Build order (first submission 10-25 19:30)
 
@@ -191,7 +191,10 @@ Run 10-24/25 on data through the 10-23 close. Submit after 10-25 19:30 for trade
 | Week 1 | Quant self-development on; Run B; Director weekly; Sentinel text monitors |
 
 ## 10. Open decisions
-- ~~Source for 60m bars~~ → Fugle (key pending), yfinance fallback.
 - ~~Deterministic factor ranking~~ → keep, as a Quant tool + shadow portfolio.
-- ~~Bull/Bear coverage on Day 0~~ → all 150.
+- ~~Bull/Bear coverage on Day 0~~ → the **analysis list** from the uptrend screen (`harness/screen.py`, config
+  `screen:`, 0 tokens). Uptrend = close > MA50, MA20 > MA50, MA50 up over 10 days, 20d turnover ≥ 3億. List =
+  uptrend AI + uptrend defensive + core exemptions (2330, 2454, 2317, 2308, 2382, 3711) + holdings; off_theme never.
+  New buys must come from the list (checked in `workflows.py`, to move into Compliance). 10-20: 61 stocks.
+- ~~Fugle~~ → TW 60m from Fugle (2 years, regular session); yfinance fallback.
 - ~~Runtime~~ → our own harness (`harness/`); every agent except the Concierge can build tools.

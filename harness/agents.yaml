@@ -27,8 +27,8 @@ agents:
     output: StockView
     role: 為每檔標的找出最有力的做多理由，用數據說服交易員買進或續抱。
     writes: [bull_report]
-    max_steps: 12
-    max_tool_calls: 15
+    max_steps: 8                   # context already carries snapshot, peers, direction (workflows.stock_brief)
+    max_tool_calls: 6
     timeout_s: 600
 
   bear:
@@ -37,8 +37,8 @@ agents:
     output: StockView
     role: 為每檔標的找出最有力的不買/賣出理由，用數據說服交易員避開或減碼。
     writes: [bear_report]
-    max_steps: 12
-    max_tool_calls: 15
+    max_steps: 8
+    max_tool_calls: 6
     timeout_s: 600
 
   trader:

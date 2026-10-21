@@ -170,6 +170,27 @@ async def db_schema(ctx: ToolContext, a: NoArgs):
                       "US/indices daily and TW 60m: yfinance. TAIEX/TPEX = TW indices; ^TWII also available."]}
 
 
+class ScreenArgs(BaseModel):
+    only_listed: bool = Field(True, description="Only stocks on the analysis list (False = all 150)")
+
+
+@core_tool("uptrend_screen", "Deterministic uptrend screen (config `screen:`): close>MA50, MA20>MA50, MA50 rising, "
+           "20d turnover ≥ 3億; analysis list = uptrend AI + uptrend defensive + core exemptions + holdings. New buys "
+           "must come from this list. Rows carry the standard indicator snapshot.", ScreenArgs)
+async def uptrend_screen(ctx: ToolContext, a: ScreenArgs):
+    from .screen import screen
+    port = ctx.harness.bb.get_artifact("portfolio", "current")
+    held = [x["ticker"] for x in port["content"]["holdings"]] if port else []
+    s = await asyncio.to_thread(screen, _sdk(ctx), held)
+    out = s[s.in_list] if a.only_listed else s
+    out = out.assign(turnover_20d_e8=out.turnover_20d / 1e8)
+    cols = ["code", "group", "reason", "uptrend", "liquid", "r20", "r60", "vs_ma50", "ma50_slope", "turnover_20d_e8",
+            "off_52w_high"]
+    return ToolOutput({"as_of": ctx.as_of, "n_listed": int(s.in_list.sum()), "turnover unit": "億",
+                       **_df(out[cols].round(3), 150)},
+                      [{"kind": "screen", "n_listed": int(s.in_list.sum())}])
+
+
 class BarsArgs(BaseModel):
     symbol: str = Field(description="TW code like '2330', TW index 'TAIEX'/'TPEX', or a US ticker like 'NVDA', '^SOX'")
     timeframe: Literal["60m", "1d", "1w"] = "1d"
@@ -334,8 +355,13 @@ async def create_tool(ctx: ToolContext, a: CreateToolArgs):
 
 
 class RunPythonArgs(BaseModel):
-    code: str = Field(description="Python using `sdk`, `pd`, `np`; assign the answer to `result`. Same import "
-                                  "allowlist and sandbox as create_tool. For one-off analysis; build a tool if reusable.")
+    code: str = Field(description="Python using `sdk`, `pd`, `np`; assign the answer to `result` (print() goes to "
+                                  "stdout). Same import allowlist and sandbox as create_tool. For one-off analysis; "
+                                  "build a tool if reusable. sdk API: sdk.bars(symbol, tf='1d'|'60m'|'1w', start=None, "
+                                  "end=None, last_n=None) -> DataFrame indexed by ts with open/high/low/close/volume/"
+                                  "source (split-adjusted); sdk.bars_many(symbols, tf) -> long DataFrame with symbol, "
+                                  "ts; sdk.closes(symbols) -> wide closes; sdk.universe(segment=None); "
+                                  "sdk.segments(); sdk.tool(name)(**params); sdk.query(sql); sdk.as_of.")
 
 
 @core_tool("run_python", "Run one-off sandboxed analysis code over the market DB.", RunPythonArgs)

@@ -6,7 +6,7 @@ import json
 import logging
 
 from .agent import AgentResult, Harness
-from .config import settings, universe
+from .config import settings
 
 log = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ async def _fan_out(h: Harness, agent: str, tasks: list[tuple[str, str, dict]], r
 
 
 async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict:
-    """Director → Quant pack → Bull/Bear for every stock → Trader. Returns a summary of what was produced."""
+    """Director → uptrend screen → Bull/Bear on the analysis list → Trader. Returns a summary of what was produced."""
     run_id = h.start_run("day0", as_of, {"tickers": tickers})
     summary: dict = {"run_id": run_id}
     try:
@@ -39,19 +39,16 @@ async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict
         h.bb.put_artifact(run_id, "director", "direction_report", "current", d.result)
         summary["direction"] = {k: d.result[k] for k in ("regime", "stance", "cash_range")}
 
-        # 2. quant pack shared by Bull/Bear/Trader
-        q = await h.run_agent("quant", (
-            "為全部 150 檔標的準備標準指標包並存成工具（若尚無）：近 5/20/60/120 日報酬、20/60 日波動度、"
-            "收盤相對 MA20/MA50/MA120、MA20>MA50 趨勢旗標、20 日平均成交值、52 週高點距離，"
-            "以及各 segment 的中位數動能與站上 MA50 比例。回覆時說明工具名稱與欄位。"), run_id)
-        if q.status == "ok":
-            h.bb.put_artifact(run_id, "quant", "quant_pack", "day0", q.result)
-        summary["quant"] = q.status
+        # 2. uptrend screen (code, 0 tokens): who gets Bull/Bear reports, with each stock's indicator snapshot
+        scr, scr_call = run_screen(h, run_id, as_of)
+        listed = [r for r in scr if r["in_list"] and (not tickers or r["code"] in tickers)]
+        summary["screen"] = {"n_listed": len(listed),
+                             "by_reason": {k: sum(r["reason"] == k for r in listed)
+                                           for k in ("uptrend", "core_exempt", "holding")}}
 
-        # 3. bull & bear on every stock
-        stocks = [u for u in universe() if not tickers or u["code"] in tickers]
-        items = [(u["code"], f"針對 {u['code']} {u['name']}（{u['segment']}）撰寫報告。", {"stock": u})
-                 for u in stocks]
+        # 3. bull & bear on the analysis list
+        items = [(r["code"], f"針對 {r['code']} {r['name']}（{r['segment']}）撰寫報告。", ctx)
+                 for r in listed for ctx in [stock_brief(h, scr, scr_call, r)]]
         bull, bear = await asyncio.gather(
             _fan_out(h, "bull", [(k, t.replace("撰寫報告", "撰寫看多報告"), c) for k, t, c in items], run_id, "bull_report"),
             _fan_out(h, "bear", [(k, t.replace("撰寫報告", "撰寫看空報告"), c) for k, t, c in items], run_id, "bear_report"))
@@ -67,10 +64,14 @@ async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict
                   for k, _, _ in items]
         t = await h.run_agent("trader", (
             "從全現金開始建立初始投資組合。先閱讀持股方向報告與下方多空摘要，對有興趣的標的再讀完整報告"
-            "（read_artifact kind=bull_report/bear_report），必要時查資料或請 Quant 計算。"), run_id,
-            context={"bull_bear_digest": digest})
+            "（read_artifact kind=bull_report/bear_report），必要時查資料或請 Quant 計算。"
+            "只能買進分析名單（analysis_list）內的標的。"), run_id,
+            context={"bull_bear_digest": digest, "analysis_list": [k for k, _, _ in items]})
         if t.status != "ok":
             raise RuntimeError(f"trader failed: {t.result}")
+        outside = [x["ticker"] for x in t.result["holdings"] if x["ticker"] not in {k for k, _, _ in items}]
+        if outside:
+            raise RuntimeError(f"trader picked stocks outside the analysis list: {outside}")
         h.bb.put_artifact(run_id, "trader", "portfolio", "current", t.result)
         for hold in t.result["holdings"]:
             h.bb.put_artifact(run_id, "trader", "thesis", hold["ticker"], hold["thesis"])
@@ -93,6 +94,7 @@ async def daily(h: Harness, as_of: str) -> dict:
         if port is None:
             raise RuntimeError("no current portfolio; run day0 first")
         held = [x["ticker"] for x in port["content"]["holdings"]]
+        listed = {r["code"] for r in run_screen(h, run_id, as_of, held)[0] if r["in_list"]}
         s = await h.run_agent("sentinel", "檢查今天的新資料是否對持股或市場方向構成重大變化。", run_id,
                               context={"holdings": held})
         if s.status != "ok":
@@ -112,9 +114,13 @@ async def daily(h: Harness, as_of: str) -> dict:
                              _fan_out(h, "bear", items, run_id, "bear_report"))
         t = await h.run_agent("trader", (
             "哨兵回報重大變化（見背景資料）。閱讀更新後的多空報告與相關 thesis，決定是否調整持股；"
-            "不調整就回傳空的 changes 並說明理由。"), run_id, context={"major_changes": major}, schema="TradeDecision")
+            "不調整就回傳空的 changes 並說明理由。新買進（BUY）只能從分析名單（analysis_list）挑選。"), run_id,
+            context={"major_changes": major, "analysis_list": sorted(listed)}, schema="TradeDecision")
         if t.status != "ok":
             raise RuntimeError(f"trader failed: {t.result}")
+        outside = [c.get("ticker") for c in t.result["changes"] if c.get("action") == "BUY" and c.get("ticker") not in listed]
+        if outside:
+            raise RuntimeError(f"trader bought stocks outside the analysis list: {outside}")
         h.bb.put_artifact(run_id, "trader", "trade_decision", as_of[:10], t.result)
         summary["decision"] = t.result
         h.bb.end_run(run_id, "ok")
@@ -123,6 +129,43 @@ async def daily(h: Harness, as_of: str) -> dict:
         summary["error"] = str(e)
         h.bb.end_run(run_id, "failed")
     return summary
+
+
+def stock_brief(h: Harness, rows: list[dict], call_id: int, r: dict) -> dict:
+    """Pre-assembled Bull/Bear context so the agent doesn't spend steps rediscovering it."""
+    from statistics import median
+    from .data import docs
+    peers = [x for x in rows if x["segment"] == r["segment"] and x.get("r20") is not None]
+    by_r20 = sorted(peers, key=lambda x: -x["r20"])
+    d = h.bb.get_artifact("direction_report", "current")
+    return {
+        "note": (f"以下快照與同業統計來自 [call #{call_id}]（程式計算的多頭篩選），引用時 evidence 填 {call_id}，"
+                 "不必重算。只在需要額外資料時才呼叫工具。"
+                 + ("" if docs.count() else "研究報告/新聞庫目前是空的，不必 search_docs。")),
+        "stock": r,
+        "segment_peers": {"n": len(peers), "median_r20": median(x["r20"] for x in peers) if peers else None,
+                          "median_r60": median(x["r60"] for x in peers if x.get("r60") is not None) if peers else None,
+                          "share_uptrend": sum(x["uptrend"] for x in peers) / len(peers) if peers else None,
+                          "r20_rank": next((i + 1 for i, x in enumerate(by_r20) if x["code"] == r["code"]), None),
+                          "top_by_r20": [x["code"] for x in by_r20[:5]]},
+        "direction_report": ({k: d["content"].get(k) for k in ("regime", "stance", "rotation_summary", "core",
+                                                                 "satellite", "defensive", "cash_range")}
+                             if d else None),
+    }
+
+
+def run_screen(h: Harness, run_id: int, as_of: str, holdings: list[str] | None = None) -> tuple[list[dict], int]:
+    """Run the uptrend screen, log it as a tool call (so agents can cite its snapshot as evidence) and store it as
+    the day's `screen` artifact. Returns (rows, call id)."""
+    from .screen import screen
+    from .tools_core import _sdk
+    df = screen(_sdk(type("Ctx", (), {"as_of": as_of})), holdings)
+    rows = json.loads(df.to_json(orient="records", double_precision=6))
+    params = settings()["screen"]
+    call_id = h.bb.log_tool_call(run_id, None, "code", "uptrend_screen", {"holdings": holdings or []}, True,
+                                 json.dumps(rows, ensure_ascii=False), [{"kind": "screen", "params": params}], 0)
+    h.bb.put_artifact(run_id, "code", "screen", as_of[:10], {"params": params, "call_id": call_id, "rows": rows})
+    return rows, call_id
 
 
 def dump(summary: dict) -> str:
