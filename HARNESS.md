@@ -114,9 +114,10 @@ Run 10-24/25 on data through the 10-23 close. Submit after 10-25 19:30 for trade
 
 1. **Director** reads the theme/philosophy, macro data and the segment rotation tables (it can ask Quant), then
    writes the **Direction Report**. The same agent also writes the ETF strategy document (PDF due 10-21 → 10-26).
-2. **Quant** computes the standard indicator pack for the whole universe and the segment tables.
-3. **Bull and Bear** each write a short summary + report for every in-theme stock (about 130 of 150). They run in
-   parallel with the mid model. Each report must cite tool results.
+2. **Uptrend screen (code, `harness/screen.py`)** builds the analysis list and each stock's indicator snapshot,
+   logged as a tool call so agents can cite it.
+3. **Bull and Bear** each write a report for every stock on the analysis list (~43 on 10-21), in parallel with the
+   mid model, with the snapshot, segment peers and direction summary in their context (`stock_brief`).
 4. **Trader** reads the Direction Report and the reports, queries the DB or Quant as needed, and outputs:
    - the portfolio: ticker, sleeve, target weight;
    - a **thesis per holding**:
@@ -124,14 +125,20 @@ Run 10-24/25 on data through the 10-23 close. Submit after 10-25 19:30 for trade
      - *machine-checkable monitors*, e.g. `close < MA50 for 2 days`, `revenue YoY < 10%`, `foreign net sell 5d > X`;
      - *text monitors*, e.g. "CoWoS capacity cut", "customer loss";
      - invalidation conditions.
-5. **Compliance (code)** checks the portfolio. Any violation goes back to the Trader with reasons (at most 2
-   revision rounds). After that, code clamps as a last resort, and every clamp is logged.
-6. **Assembler (code)** computes orders with the official formula, builds the D-Plan and validates it. The D-Plan is
-   built from these parts:
-   - sources and observations: from the tool log;
-   - market_view: from the Director;
-   - inferences: from the Trader plus the Bull/Bear arguments it accepted;
-   - decisions: from the Trader.
+5. **Compliance (code, `harness/compliance.py`)** checks the targets: contest rules plus the limits declared in the
+   strategy document. A violation goes back to the Trader once; then `repair()` clips/drops/scales (logged), and
+   anything still wrong (e.g. holdings count) fails the run.
+6. **D-Plan (code + Trader, `make_dplan` in `workflows.py`)**:
+   - book: DataPack (or the NT$1B starting book) + T-1 raw closes from the DB;
+   - decisions: targets vs holdings → BUY/ADD/TRIM/SELL_ALL, skipping rebalances < 0.3% NAV;
+   - sources + observations: the **fact book** (`harness/facts.py`), generated from the DB with keys like
+     `mkt:^SOX`, `stk:2330`, `seg:pcb_ccl_substrates`;
+   - market_view + inferences: the Trader writes them (schema `DPlanNarrative`) citing fact keys only; every decided
+     or unchanged ticker must be covered (one retry, else the no-trade plan);
+   - ids, orders (official formula), posture, cash range, metadata: code (`dplan_build.py`);
+   - `dplan.validate` must return no issues before `out/dplan/D-Plan_<team>_<date>.json` is written; otherwise the
+     plan goes to `out/dplan/rejected/` and the no-trade plan is tried. Tests: `tests/test_dplan.py` (TEAM_042 passes,
+     TEAM_043's three defects caught).
 
 ### 6.2 Daily maintenance
 - **Run A (~20:00, T-1):**

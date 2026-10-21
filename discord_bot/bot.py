@@ -146,7 +146,7 @@ class ConciergeBot(discord.Client):
                 continue
             await send(ch, request_text(r))
             self.h.bb.set_human_request(r["id"], "notified")
-        done = self.h.bb._all("SELECT id FROM runs WHERE kind IN ('day0','daily') AND status != 'running' AND id > ? "
+        done = self.h.bb._all("SELECT id FROM runs WHERE kind IN ('day0','daily') AND status NOT IN ('running', 'cancelled') AND id > ? "
                               "ORDER BY id", (self.state["last_run_id"],))
         for r in done:
             async with self.busy:
