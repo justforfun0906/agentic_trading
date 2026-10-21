@@ -64,7 +64,18 @@ it returns a structured output (pydantic schema). Agents talk to each other thro
   - the 150 TW stocks, TAIEX and the OTC index;
   - US: SPX, NDX, SOX, VIX, US10Y, DXY, USD/TWD, TSM, NVDA, AMD, AVGO, MU, SMCI, DELL, MSFT, GOOGL, AMZN, META,
     AAPL (extendable).
-- Also `inst_flows`, `margin`, `valuation`, `monthly_revenue`, `financials`, `night_session`.
+- `stock_daily(dataset, symbol, date, field, value, avail_at, source)`, long format, official rows never
+  overwritten by vendors (built 10-21, `python -m harness.fetch p0-backfill`; `daily` keeps it current):
+  - `inst`: 三大法人買賣超 per stock in shares (TWSE T86 / TPEx, ~45 trading days back);
+  - `valuation`: PER / PBR / dividend yield (TWSE BWIBBU / TPEx latest; FinMind 1-year history);
+  - `revenue`: monthly revenue, date = month start (MOPS via the TWSE/TPEx open APIs for the latest month with
+    YoY/MoM, available at 出表日期; FinMind ~2 years, available at its create_time);
+  - `tx_day` / `tx_night`: TAIEX futures near month (TAIFEX daily report; the night session is dated by the
+    morning it ends and is available 05:05).
+- `etf_holdings(etf, date, code, name, weight, shares)`: full holdings of the organiser's 30 active ETFs from
+  MoneyDJ (vendor; daily, no history, `avail_at` = fetch time). Feeds Active Share (Compliance + `active_share`
+  tool) and "what other active managers own".
+- Still to add: margin (融資融券), financial statements, news.
 - Sources (`harness/fetch.py`, `python -m harness.cli data backfill|daily|status`):
   - TWSE/TPEx official daily closes are **authoritative** (the order formula uses them) and are never overwritten.
   - TW daily history: FinMind. US/indices daily: yfinance.

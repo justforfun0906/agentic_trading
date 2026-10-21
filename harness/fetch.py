@@ -248,6 +248,256 @@ def main_fugle_60m():
 
 
 # --- entry points ---------------------------------------------------------------------------------------
+# --- P0 datasets: institutional flows, valuation, monthly revenue, TAIEX futures, active-ETF holdings --------
+TWSE_T86 = "https://www.twse.com.tw/rwd/zh/fund/T86"
+TPEX_INST = "https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade"
+TWSE_PE = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
+TPEX_PE = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
+TWSE_REV = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"
+TPEX_REV = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"
+TAIFEX_REPORT = "https://www.taifex.com.tw/cht/3/futDailyMarketReport"
+MONEYDJ_HOLDINGS = "https://www.moneydj.com/etf/x/basic/basic0007b.xdjhtm"
+INST_AVAIL = timedelta(hours=16, minutes=30)     # T86 is out after ~15:00
+PE_AVAIL = timedelta(hours=17, minutes=30)
+
+
+def _series(rows: list[dict], dataset: str, source: str) -> pd.DataFrame:
+    """rows: symbol, date, avail_at, + one key per field → long frame for upsert_series."""
+    out = []
+    for r in rows:
+        for k, v in r.items():
+            if k not in ("symbol", "date", "avail_at") and v is not None:
+                out.append({"dataset": dataset, "symbol": r["symbol"], "date": pd.Timestamp(r["date"]).date(),
+                            "field": k, "value": float(v), "avail_at": r["avail_at"], "source": source})
+    return pd.DataFrame(out)
+
+
+def _trading_days_back(n: int) -> list[date]:
+    d, out = date.today(), []
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append(d)
+        d -= timedelta(days=1)
+    return out
+
+
+def inst_flows(mdb: MarketDB, days: int = 1) -> int:
+    """三大法人買賣超 per stock (shares), official TWSE T86 + TPEx, for the last `days` weekdays."""
+    codes = {u["code"]: u["market"] for u in universe()}
+    total = 0
+    for d in _trading_days_back(days):
+        rows = []
+        try:
+            js = _get_json(TWSE_T86, {"date": d.strftime("%Y%m%d"), "selectType": "ALLBUT0999", "response": "json"})
+            if js.get("stat") == "OK":
+                f = js["fields"]
+                ix = {k: f.index(k) for k in ("證券代號", "外陸資買賣超股數(不含外資自營商)", "外資自營商買賣超股數",
+                                              "投信買賣超股數", "自營商買賣超股數", "三大法人買賣超股數")}
+                for r in js["data"]:
+                    c = r[ix["證券代號"]].strip()
+                    if codes.get(c) == "twse":
+                        rows.append({"symbol": c, "date": d, "avail_at": pd.Timestamp(d) + INST_AVAIL,
+                                     "foreign_net": (_num(r[ix["外陸資買賣超股數(不含外資自營商)"]]) or 0)
+                                     + (_num(r[ix["外資自營商買賣超股數"]]) or 0),
+                                     "trust_net": _num(r[ix["投信買賣超股數"]]),
+                                     "dealer_net": _num(r[ix["自營商買賣超股數"]]),
+                                     "total_net": _num(r[ix["三大法人買賣超股數"]])})
+            n = mdb.upsert_series(_series(rows, "inst", "twse"))
+            time.sleep(3)   # TWSE throttles bursts
+            js = _get_json(TPEX_INST, {"type": "Daily", "sect": "EW", "date": d.strftime("%Y/%m/%d"), "response": "json"})
+            rows = []
+            for t in js.get("tables", []):
+                # columns: code, name, foreign ex-dealer (buy, sell, net), foreign dealer (3), foreign total (3),
+                # trust (3), dealer own (3), dealer hedge (3), dealer total (3), three-institution total
+                for r in t.get("data", []):
+                    c = r[0].strip()
+                    if codes.get(c) == "tpex" and len(r) >= 24:
+                        rows.append({"symbol": c, "date": d, "avail_at": pd.Timestamp(d) + INST_AVAIL,
+                                     "foreign_net": _num(r[10]), "trust_net": _num(r[13]),
+                                     "dealer_net": _num(r[22]), "total_net": _num(r[23])})
+            n += mdb.upsert_series(_series(rows, "inst", "tpex"))
+            total += n
+            log.info("inst %s: %d rows", d, n)
+        except Exception as e:
+            log.warning("inst %s failed: %s", d, e)
+        time.sleep(3)
+    mdb.log_fetch("twse/tpex", f"{TWSE_T86} + {TPEX_INST}", total, f"三大法人 {days} days")
+    return total
+
+
+def valuation_latest(mdb: MarketDB) -> int:
+    """PER / PBR / dividend yield for the latest session, official."""
+    codes = {u["code"]: u["market"] for u in universe()}
+    rows = {"twse": [], "tpex": []}
+    for r in _get_json(TWSE_PE):
+        if codes.get(r["Code"]) == "twse":
+            d = _roc_date(r["Date"])
+            rows["twse"].append({"symbol": r["Code"], "date": d, "avail_at": d + PE_AVAIL, "per": _num(r["PEratio"]),
+                                 "pbr": _num(r["PBratio"]), "dividend_yield": _num(r["DividendYield"])})
+    for r in _get_json(TPEX_PE):
+        c = r["SecuritiesCompanyCode"]
+        if codes.get(c) == "tpex":
+            d = _roc_date(r["Date"])
+            rows["tpex"].append({"symbol": c, "date": d, "avail_at": d + PE_AVAIL, "per": _num(r["PriceEarningRatio"]),
+                                 "pbr": _num(r["PriceBookRatio"]), "dividend_yield": _num(r["YieldRatio"])})
+    n = sum(mdb.upsert_series(_series(v, "valuation", k)) for k, v in rows.items())
+    mdb.log_fetch("twse/tpex", f"{TWSE_PE} + {TPEX_PE}", n, "PER/PBR/yield latest")
+    return n
+
+
+def finmind_dataset(mdb: MarketDB, dataset: str, start: str, convert) -> int:
+    """Per-stock FinMind history; `convert(js_row) -> row dict or None`."""
+    token = env("FINMIND_TOKEN", required=False)
+    total = 0
+    for i, u in enumerate(universe()):
+        params = {"dataset": dataset, "data_id": u["code"], "start_date": start, **({"token": token} if token else {})}
+        try:
+            data = _get_json(FINMIND, params).get("data", [])
+        except Exception as e:
+            log.warning("finmind %s %s failed: %s", dataset, u["code"], e)
+            continue
+        rows = [x for x in (convert(r) for r in data) if x]
+        total += mdb.upsert_series(_series(rows, {"TaiwanStockPER": "valuation",
+                                                  "TaiwanStockMonthRevenue": "revenue"}[dataset], "finmind"))
+        if not token and i % 50 == 49:
+            time.sleep(2)
+    mdb.log_fetch("finmind", f"{FINMIND}?dataset={dataset}", total, f"{dataset} from {start}")
+    return total
+
+
+def _per_row(r):
+    d = pd.Timestamp(r["date"])
+    return {"symbol": r["stock_id"], "date": d, "avail_at": d + PE_AVAIL, "per": r.get("PER") or None,
+            "pbr": r.get("PBR") or None, "dividend_yield": r.get("dividend_yield")}
+
+
+def _revenue_row(r):
+    # date = first day of the revenue month; knowable once announced (create_time), taken as end of that day
+    month = pd.Timestamp(year=int(r["revenue_year"]), month=int(r["revenue_month"]), day=1)
+    avail = pd.Timestamp(r["create_time"]) + timedelta(hours=23, minutes=59) if r.get("create_time") else \
+        month + pd.offsets.MonthBegin(1) + timedelta(days=10)
+    return {"symbol": r["stock_id"], "date": month, "avail_at": avail, "revenue": r.get("revenue")}
+
+
+def revenue_latest(mdb: MarketDB) -> int:
+    """The latest month's revenue for every listed/OTC company (MOPS data served by the TWSE/TPEx open APIs).
+    Knowable at the 出表日期; companies may announce earlier, which the FinMind history records."""
+    codes = {u["code"] for u in universe()}
+    rows = []
+    for url in (TWSE_REV, TPEX_REV):
+        for r in _get_json(url):
+            if r["公司代號"] in codes:
+                ym = r["資料年月"]
+                month = pd.Timestamp(year=int(ym[:-2]) + 1911, month=int(ym[-2:]), day=1)
+                rows.append({"symbol": r["公司代號"], "date": month,
+                             "avail_at": _roc_date(r["出表日期"]) + timedelta(hours=23, minutes=59),
+                             "revenue": (_num(r["營業收入-當月營收"]) or 0) * 1000,      # 千元 → 元
+                             "yoy_pct": _num(r["營業收入-去年同月增減(%)"]),
+                             "mom_pct": _num(r["營業收入-上月比較增減(%)"]),
+                             "ytd_yoy_pct": _num(r["累計營業收入-前期比較增減(%)"])})
+    n = mdb.upsert_series(_series(rows, "revenue", "mops"))
+    mdb.log_fetch("mops", f"{TWSE_REV} + {TPEX_REV}", n, "monthly revenue latest")
+    return n
+
+
+def _taifex_tx(day: date, market_code: str) -> dict | None:
+    """Near-month TX from the TAIFEX daily report. market_code '0' = regular session, '1' = after-hours (the night
+    session that ends at 05:00 on `day`). Columns are matched by header: the two sessions' tables differ."""
+    import html as _html
+    import re
+    r = requests.post(TAIFEX_REPORT, headers=UA, timeout=30,
+                      data={"queryType": "2", "marketCode": market_code, "commodity_id": "TX",
+                            "queryDate": day.strftime("%Y/%m/%d")})
+    t = r.text[r.text.find('id="printhere"'):]
+    cell = lambda c: re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", "", c))).strip()
+    rows = [[cell(c) for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.S | re.I)]
+            for row in re.findall(r"<tr[^>]*>(.*?)</tr>", t, re.S | re.I)]
+    head = next((x for x in rows if x and x[0] == "契約"), None)
+    data = next((x for x in rows if x and x[0] == "TX"), None)
+    if not head or not data:
+        return None
+    rec = dict(zip(head, data))
+    num = lambda k: _num(str(rec.get(k, "")).lstrip("▲▼").rstrip("%"))
+    vol = next((k for k in ("*一般交易時段成交量", "*成交量") if k in rec), None)
+    return {"contract": rec["到期月份(週別)"], "open": num("開盤價"), "high": num("最高價"), "low": num("最低價"),
+            "close": num("最後成交價"), "change": num("漲跌價"), "change_pct": num("漲跌%"),
+            "volume": num(vol) if vol else None, "settle": num("結算價"), "oi": num("*未沖銷契約量")}
+
+
+def taifex_tx(mdb: MarketDB, days: int = 1) -> int:
+    rows = []
+    for d in _trading_days_back(days):
+        for code, name, avail in (("0", "tx_day", timedelta(hours=14)), ("1", "tx_night", timedelta(hours=5, minutes=5))):
+            try:
+                x = _taifex_tx(d, code)
+            except Exception as e:
+                log.warning("taifex %s %s: %s", d, name, e)
+                continue
+            if x:
+                rows.append((name, {"symbol": "TX", "date": d, "avail_at": pd.Timestamp(d) + avail,
+                                    **{k: v for k, v in x.items() if k != "contract"},
+                                    "contract_month": float(x["contract"])}))
+            time.sleep(1)
+    n = sum(mdb.upsert_series(_series([r], ds, "taifex")) for ds, r in rows)
+    mdb.log_fetch("taifex", TAIFEX_REPORT, n, f"TX near month {days} days")
+    return n
+
+
+def active_etfs() -> list[dict]:
+    """The organiser's active-ETF list (docs/md/玉山挑戰賽_主動型ETF列表_v1.md)."""
+    import re
+    from .config import ROOT
+    text = (ROOT / "docs" / "md" / "玉山挑戰賽_主動型ETF列表_v1.md").read_text()
+    return [{"code": c, "name": n.strip()} for c, n in re.findall(r"\|`(\d{5}A)`\|`([^`]+)`\|", text)]
+
+
+def etf_holdings(mdb: MarketDB) -> int:
+    """Full holdings of every active ETF from MoneyDJ (vendor; compiled from the issuers' daily disclosures).
+    Only the current day is published, so there is no history; avail_at is the fetch time."""
+    import html as _html
+    import re
+    total, now = 0, datetime.now(TPE).replace(tzinfo=None, microsecond=0)
+    for e in active_etfs():
+        for suffix in (".TW", ".TWO"):
+            try:
+                r = requests.get(MONEYDJ_HOLDINGS, params={"etfid": e["code"] + suffix}, headers=UA, timeout=30)
+                r.encoding = "utf-8"
+                text = re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", r.text)))
+            except Exception as ex:
+                log.warning("etf %s: %s", e["code"], ex)
+                continue
+            m = re.search(r"全部持股 資料日期：(\d{4}/\d{2}/\d{2})", text)
+            if m:
+                break
+        else:
+            log.warning("etf %s: no holdings table", e["code"])
+            continue
+        day = pd.Timestamp(m.group(1)).date()
+        body = text[m.end():]
+        rows = [{"etf": e["code"], "date": day, "code": code, "name": name.strip(), "weight": float(w) / 100,
+                 "shares": _num(sh), "avail_at": now, "source": "moneydj"}
+                for name, code, w, sh in re.findall(r"(\S+?)\(([0-9A-Z]+)\.(?:TW|TWO)\) ([\d.]+) ([\d,]+)", body)]
+        if not rows:
+            log.warning("etf %s: holdings table empty (foreign-stock ETF?)", e["code"])
+        total += mdb.upsert_etf_holdings(pd.DataFrame(rows))
+        time.sleep(1)
+    mdb.log_fetch("moneydj", MONEYDJ_HOLDINGS, total, "active ETF full holdings")
+    return total
+
+
+def p0_backfill(mdb: MarketDB | None = None):
+    mdb = mdb or db()
+    start1y = (date.today() - timedelta(days=380)).isoformat()
+    log.info("inst flows: %s", inst_flows(mdb, 45))
+    log.info("valuation history: %s", finmind_dataset(mdb, "TaiwanStockPER", start1y, _per_row))
+    log.info("valuation latest: %s", valuation_latest(mdb))
+    log.info("revenue history: %s", finmind_dataset(mdb, "TaiwanStockMonthRevenue",
+                                                    (date.today() - timedelta(days=800)).isoformat(), _revenue_row))
+    log.info("revenue latest: %s", revenue_latest(mdb))
+    log.info("TX futures: %s", taifex_tx(mdb, 25))
+    log.info("ETF holdings: %s", etf_holdings(mdb))
+
+
 def backfill(mdb: MarketDB | None = None):
     mdb = mdb or db()
     days = settings()["data"].get("history_days", 400)
@@ -271,17 +521,26 @@ def daily(mdb: MarketDB | None = None):
     log.info("US daily rows: %s", yf_us_daily(mdb, "1mo"))
     log.info("TW 60m rows: %s", tw_60m(mdb, 5))
     log.info("splits: %s", yf_splits(mdb))
+    for name, fn in (("inst", lambda: inst_flows(mdb, 3)), ("valuation", lambda: valuation_latest(mdb)),
+                     ("revenue", lambda: revenue_latest(mdb)), ("TX", lambda: taifex_tx(mdb, 2)),
+                     ("ETF holdings", lambda: etf_holdings(mdb))):
+        try:
+            log.info("%s rows: %s", name, fn())
+        except Exception as e:   # one source failing must not stop the others
+            log.warning("%s failed: %s", name, e)
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["backfill", "daily", "status"])
+    p.add_argument("cmd", choices=["backfill", "daily", "p0-backfill", "status"])
     a = p.parse_args()
     if a.cmd == "backfill":
         backfill()
     elif a.cmd == "daily":
         daily()
+    elif a.cmd == "p0-backfill":
+        p0_backfill()
     print(db().coverage().to_string())
 
 

@@ -1,4 +1,5 @@
-"""Market DB (DuckDB): OHLCV bars for the TW universe, TW indices and the US list, plus a fetch log.
+"""Market DB (DuckDB): OHLCV bars for the TW universe, TW indices and the US list, per-stock daily datasets
+(institutional flows, valuation, monthly revenue, TAIEX futures), active-ETF holdings, and a fetch log.
 
 Times are Taipei local (naive TIMESTAMP, implicitly +08:00). Each bar carries `avail_at`, the moment it was
 knowable; reads take an `as_of` and never return a bar with `avail_at > as_of` (look-ahead guard).
@@ -16,6 +17,7 @@ import pandas as pd
 from .config import TPE, iso, path
 
 OFFICIAL = ("twse", "tpex")
+OFFICIAL_SERIES = ("twse", "tpex", "mops", "taifex")   # stock_daily rows from these are never overwritten by vendors
 TW_CLOSE_AVAIL = timedelta(hours=14, minutes=30)     # TW daily bar knowable at 14:30 on its date
 US_CLOSE_AVAIL = timedelta(days=1, hours=5, minutes=15)  # US close lands ~04:00-05:00 Taipei the next day
 
@@ -25,6 +27,12 @@ CREATE TABLE IF NOT EXISTS bars (
   avail_at TIMESTAMP, source VARCHAR, fetched_at TIMESTAMP, PRIMARY KEY (symbol, tf, ts));
 CREATE TABLE IF NOT EXISTS splits (
   symbol VARCHAR, ex_date DATE, ratio DOUBLE, source VARCHAR, fetched_at TIMESTAMP, PRIMARY KEY (symbol, ex_date));
+CREATE TABLE IF NOT EXISTS stock_daily (
+  dataset VARCHAR, symbol VARCHAR, date DATE, field VARCHAR, value DOUBLE,
+  avail_at TIMESTAMP, source VARCHAR, fetched_at TIMESTAMP, PRIMARY KEY (dataset, symbol, date, field));
+CREATE TABLE IF NOT EXISTS etf_holdings (
+  etf VARCHAR, date DATE, code VARCHAR, name VARCHAR, weight DOUBLE, shares DOUBLE,
+  avail_at TIMESTAMP, source VARCHAR, fetched_at TIMESTAMP, PRIMARY KEY (etf, date, code));
 CREATE SEQUENCE IF NOT EXISTS fetch_seq;
 CREATE TABLE IF NOT EXISTS fetch_log (
   id BIGINT DEFAULT nextval('fetch_seq') PRIMARY KEY, source VARCHAR, url VARCHAR, fetched_at TIMESTAMP,
@@ -86,6 +94,40 @@ class MarketDB:
             cur.register("incoming_splits", df)
             cur.execute("INSERT OR REPLACE INTO splits SELECT * FROM incoming_splits")
             cur.unregister("incoming_splits")
+        return len(df)
+
+    def upsert_series(self, df: pd.DataFrame) -> int:
+        """Long rows: dataset, symbol, date, field, value, avail_at, source. Official rows win over vendor rows,
+        and a row not yet knowable when fetched is dropped (same look-ahead guard as bars)."""
+        if df.empty:
+            return 0
+        df = df.copy()
+        df["fetched_at"] = _naive_tpe(None)
+        df = df[pd.to_datetime(df["avail_at"]) <= df["fetched_at"]].dropna(subset=["value"])
+        df = df[["dataset", "symbol", "date", "field", "value", "avail_at", "source", "fetched_at"]]
+        with self.lock:
+            cur = self._cur()
+            cur.register("incoming_series", df)
+            cur.execute(f"""
+                INSERT INTO stock_daily SELECT * FROM incoming_series
+                ON CONFLICT (dataset, symbol, date, field) DO UPDATE SET
+                  value=excluded.value, avail_at=excluded.avail_at, source=excluded.source,
+                  fetched_at=excluded.fetched_at
+                WHERE stock_daily.source NOT IN {OFFICIAL_SERIES} OR excluded.source IN {OFFICIAL_SERIES}""")
+            cur.unregister("incoming_series")
+        return len(df)
+
+    def upsert_etf_holdings(self, df: pd.DataFrame) -> int:
+        """Rows: etf, date, code, name, weight (fraction of NAV), shares, avail_at, source."""
+        if df.empty:
+            return 0
+        df = df.assign(fetched_at=_naive_tpe(None))[
+            ["etf", "date", "code", "name", "weight", "shares", "avail_at", "source", "fetched_at"]]
+        with self.lock:
+            cur = self._cur()
+            cur.register("incoming_etf", df)
+            cur.execute("INSERT OR REPLACE INTO etf_holdings SELECT * FROM incoming_etf")
+            cur.unregister("incoming_etf")
         return len(df)
 
     def log_fetch(self, source: str, url: str, rows: int, note: str = "") -> int:

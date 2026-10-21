@@ -50,8 +50,10 @@ async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict
                                            for k in ("uptrend", "core_exempt", "holding")}}
 
         # 3. bull & bear on the analysis list
+        sig, sig_call = run_signals(h, run_id, as_of, [r["code"] for r in listed])
         items = [(r["code"], f"針對 {r['code']} {r['name']}（{r['segment']}）撰寫報告。", ctx)
-                 for r in listed for ctx in [stock_brief(h, scr, scr_call, r)]]
+                 for r in listed for ctx in [stock_brief(h, scr, scr_call, r, {**sig.get(r["code"], {}),
+                                                                               "evidence_call": sig_call})]]
         bull, bear = await asyncio.gather(
             _fan_out(h, "bull", [(k, t.replace("撰寫報告", "撰寫看多報告"), c) for k, t, c in items], run_id, "bull_report"),
             _fan_out(h, "bear", [(k, t.replace("撰寫報告", "撰寫看空報告"), c) for k, t, c in items], run_id, "bear_report"))
@@ -77,7 +79,7 @@ async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict
             raise RuntimeError(f"trader picked stocks outside the analysis list: {outside}")
         listed_set = {k for k, _, _ in items}
         try:
-            weights, cnotes = enforce_compliance(h, run_id, t.result, set(), listed_set)
+            weights, cnotes = enforce_compliance(h, run_id, t.result, set(), listed_set, as_of)
         except RuntimeError as e:     # one chance for the Trader to fix what needs judgment
             t = await h.run_agent("trader", (
                 f"你的初始投資組合未通過合規檢查：{e}。請修正後重新提交完整的投資組合（只能從分析名單選股）。"), run_id,
@@ -85,7 +87,7 @@ async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict
                          "previous": t.result})
             if t.status != "ok":
                 raise RuntimeError(f"trader failed on the compliance retry: {t.result}")
-            weights, cnotes = enforce_compliance(h, run_id, t.result, set(), listed_set)
+            weights, cnotes = enforce_compliance(h, run_id, t.result, set(), listed_set, as_of)
         summary["compliance_notes"] = cnotes
         h.bb.put_artifact(run_id, "trader", "portfolio", "current", t.result)
         for hold in t.result["holdings"]:
@@ -158,7 +160,7 @@ async def daily(h: Harness, as_of: str) -> dict:
             for c in t.result["changes"]:
                 targets[c["ticker"]] = 0.0 if c.get("action") == "SELL_ALL" else float(c.get("target_weight") or 0)
             fake = {"holdings": [{"ticker": k, "target_weight": v} for k, v in targets.items() if v > 0]}
-            weights, cnotes = enforce_compliance(h, run_id, fake, set(held), listed)
+            weights, cnotes = enforce_compliance(h, run_id, fake, set(held), listed, as_of)
             weights.update({k: 0.0 for k, v in targets.items() if v == 0})
             summary["compliance_notes"] = cnotes
             summary["dplan"] = await make_dplan(h, run_id, as_of, weights, (0.0, 0.25), started)
@@ -263,7 +265,7 @@ async def strategy_doc(h: Harness, as_of: str) -> dict:
     return summary
 
 
-def stock_brief(h: Harness, rows: list[dict], call_id: int, r: dict) -> dict:
+def stock_brief(h: Harness, rows: list[dict], call_id: int, r: dict, signals: dict | None = None) -> dict:
     """Pre-assembled Bull/Bear context so the agent doesn't spend steps rediscovering it."""
     from statistics import median
     from .data import docs
@@ -275,6 +277,7 @@ def stock_brief(h: Harness, rows: list[dict], call_id: int, r: dict) -> dict:
                  "不必重算。只在需要額外資料時才呼叫工具。"
                  + ("" if docs.count() else "研究報告/新聞庫目前是空的，不必 search_docs。")),
         "stock": r,
+        "chips_valuation_revenue": signals,
         "segment_peers": {"n": len(peers), "median_r20": median(x["r20"] for x in peers) if peers else None,
                           "median_r60": median(x["r60"] for x in peers if x.get("r60") is not None) if peers else None,
                           "share_uptrend": sum(x["uptrend"] for x in peers) / len(peers) if peers else None,
@@ -284,6 +287,17 @@ def stock_brief(h: Harness, rows: list[dict], call_id: int, r: dict) -> dict:
                                                                  "satellite", "defensive", "cash_range")}
                              if d else None),
     }
+
+
+def run_signals(h: Harness, run_id: int, as_of: str, codes: list[str]) -> tuple[dict[str, dict], int]:
+    """Chips/valuation/revenue snapshot for `codes`, logged as a tool call so agents can cite it."""
+    from .signals import snapshot
+    from .tools_core import _sdk
+    df = snapshot(_sdk(type("Ctx", (), {"as_of": as_of})), codes)
+    rows = json.loads(df.to_json(orient="records", double_precision=6))
+    call_id = h.bb.log_tool_call(run_id, None, "code", "stock_signals", {"symbols": codes}, True,
+                                 json.dumps(rows, ensure_ascii=False), [{"kind": "signals"}], 0)
+    return {x["code"]: x for x in rows}, call_id
 
 
 def run_screen(h: Harness, run_id: int, as_of: str, holdings: list[str] | None = None) -> tuple[list[dict], int]:
@@ -315,17 +329,21 @@ NARRATIVE_TASK = """為明天的 D-Plan 撰寫決策說明（DPlanNarrative）�
 只能使用 fact_book 的數字；不得引用 fact_book 以外的數據。"""
 
 
-def enforce_compliance(h: Harness, run_id: int, port: dict, held: set[str], listed: set[str]) -> tuple[dict, list[str]]:
+def enforce_compliance(h: Harness, run_id: int, port: dict, held: set[str], listed: set[str],
+                       as_of: str) -> tuple[dict, list[str]]:
     """Check the Trader's targets; repair what code may repair. Returns ({ticker: weight}, notes); raises if the
     portfolio still breaks a rule that needs judgment (holdings count, Active Share)."""
     from . import compliance
+    from .signals import etf_top15
+    from .tools_core import _sdk
+    tops = etf_top15(_sdk(type("Ctx", (), {"as_of": as_of})))
     weights = {x["ticker"]: x["target_weight"] for x in port["holdings"]}
-    v = compliance.check(weights, held=held, analysis_list=listed)
-    notes = [f"violation: {x}" for x in v]
+    v = compliance.check(weights, held=held, analysis_list=listed, etf_top15=tops)
+    notes = [f"violation: {x}" for x in v] + ([] if tops else ["warning: no active-ETF holdings, Active Share unchecked"])
     if v:
         weights, fixes = compliance.repair(weights, held=held, analysis_list=listed)
         notes += [f"repair: {x}" for x in fixes]
-        left = compliance.check(weights, held=held, analysis_list=listed)
+        left = compliance.check(weights, held=held, analysis_list=listed, etf_top15=tops)
         if left:
             raise RuntimeError("compliance: " + "; ".join(map(str, left)))
     h.bb.put_artifact(run_id, "code", "compliance", "latest", {"weights": weights, "notes": notes})
@@ -351,7 +369,8 @@ async def make_dplan(h: Harness, run_id: int, as_of: str, targets: dict[str, flo
     else:
         decisions, unchanged = dplan_build.plan_decisions(targets, book)
     tickers = sorted({d["ticker"] for d in decisions} | set(unchanged))
-    fb.stocks(scr, tickers)
+    from .signals import snapshot as signals_snapshot
+    fb.stocks(scr, tickers, signals_snapshot(sdk, tickers) if tickers else None)
     seg_of = dict(zip(scr.code, scr.segment))
     fb.segments(scr, sorted({seg_of[t] for t in tickers if t in seg_of}))
 

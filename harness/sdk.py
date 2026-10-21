@@ -104,6 +104,48 @@ class SDK:
         df = self.bars_many(symbols, tf, start)
         return df.pivot(index="ts", columns="symbol", values="close") if not df.empty else df
 
+    def series(self, dataset: str, symbols: list[str] | None = None, fields: list[str] | None = None,
+               start: str | None = None) -> pd.DataFrame:
+        """Per-stock daily datasets knowable at as-of, long format: symbol, date, field, value, source.
+        dataset: inst (三大法人買賣超, shares: foreign_net/trust_net/dealer_net/total_net), valuation (per/pbr/
+        dividend_yield), revenue (monthly; date = first day of the month: revenue in NT$, and from MOPS yoy_pct/
+        mom_pct/ytd_yoy_pct), tx_day / tx_night (TAIEX futures near month; tx_night dated by the morning it ends)."""
+        sql = "SELECT symbol, date, field, value, source FROM stock_daily WHERE dataset = ? AND avail_at <= ? "
+        params: list = [dataset, self.as_of.to_pydatetime()]
+        if symbols:
+            sql += "AND symbol IN (SELECT unnest(?)) "
+            params.append([str(x) for x in symbols])
+        if fields:
+            sql += "AND field IN (SELECT unnest(?)) "
+            params.append(list(fields))
+        if start:
+            sql += "AND date >= ? "
+            params.append(pd.Timestamp(start).date())
+        try:
+            return self.query(sql + "ORDER BY symbol, date, field", params)
+        except duckdb.CatalogException:
+            return pd.DataFrame(columns=["symbol", "date", "field", "value", "source"])
+
+    def series_wide(self, dataset: str, field: str, symbols: list[str] | None = None,
+                    start: str | None = None) -> pd.DataFrame:
+        """index = date, one column per symbol, for one field."""
+        df = self.series(dataset, symbols, [field], start)
+        return df.pivot(index="date", columns="symbol", values="value") if not df.empty else df
+
+    def etf_holdings(self, etf: str | None = None) -> pd.DataFrame:
+        """Latest known holdings of the active ETFs: etf, date, code, name, weight (fraction of NAV), shares."""
+        sql = ("SELECT h.etf, h.date, h.code, h.name, h.weight, h.shares FROM etf_holdings h JOIN "
+               "(SELECT etf, max(date) AS d FROM etf_holdings WHERE avail_at <= ? GROUP BY etf) l "
+               "ON h.etf = l.etf AND h.date = l.d WHERE h.avail_at <= ? ")
+        params: list = [self.as_of.to_pydatetime(), self.as_of.to_pydatetime()]
+        if etf:
+            sql += "AND h.etf = ? "
+            params.append(etf)
+        try:
+            return self.query(sql + "ORDER BY h.etf, h.weight DESC", params)
+        except duckdb.CatalogException:
+            return pd.DataFrame(columns=["etf", "date", "code", "name", "weight", "shares"])
+
     def universe(self, segment: str | None = None) -> pd.DataFrame:
         """The 150 tradable stocks: code, name, market (twse/tpex), segment."""
         seg_of = {c: s for s, codes in self.segments().items() for c in codes}

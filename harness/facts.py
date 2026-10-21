@@ -11,7 +11,7 @@ from statistics import median
 
 import pandas as pd
 
-from .fetch import FINMIND, TPEX_ALL, TWSE_ALL
+from .fetch import FINMIND, TAIFEX_REPORT, TPEX_ALL, TPEX_INST, TPEX_PE, TPEX_REV, TWSE_ALL, TWSE_PE, TWSE_REV, TWSE_T86
 from .sdk import SDK
 
 US_SOURCES = {"^SOX": "費城半導體指數", "^NDX": "那斯達克100", "^GSPC": "S&P 500", "^VIX": "VIX 波動率指數",
@@ -72,7 +72,20 @@ class FactBook:
                          name=f"Yahoo Finance：{US_SOURCES.get(sym, sym)} 日收盤（{day.strftime('%Y-%m-%d')}）",
                          content_as_of=avail.strftime("%Y-%m-%dT%H:%M:00+08:00"))
 
-    # --- facts ----------------------------------------------------------------------------------------
+    def src_dataset(self, kind: str, market: str, day: str) -> str:
+        """Official per-market sources for chips (inst), valuation and revenue."""
+        url, name, auth = {
+            ("inst", "twse"): (TWSE_T86, "TWSE 三大法人買賣超日報（T86）", "twse"),
+            ("inst", "tpex"): (TPEX_INST, "TPEx 三大法人買賣明細", "tpex"),
+            ("valuation", "twse"): (TWSE_PE, "TWSE 個股本益比、殖利率及股價淨值比", "twse"),
+            ("valuation", "tpex"): (TPEX_PE, "TPEx 上櫃股票本益比、殖利率及股價淨值比", "tpex"),
+            ("revenue", "twse"): (TWSE_REV, "公開資訊觀測站 上市公司每月營業收入彙總表", "mops"),
+            ("revenue", "tpex"): (TPEX_REV, "公開資訊觀測站 上櫃公司每月營業收入彙總表", "mops"),
+        }[(kind, market)]
+        return self._src(f"{kind}_{market}", authority=auth, url=url, name=name,
+                         content_as_of=f"{str(day)[:10]}T{'16:30' if kind == 'inst' else '17:30'}:00+08:00")
+
+    # --- facts ----------------------------------------------------------------------------------------    # --- facts ----------------------------------------------------------------------------------------
     def market(self) -> list[str]:
         keys = []
         for sym, label in (("TAIEX", "加權指數"), ("TPEX", "櫃買指數")):
@@ -107,10 +120,26 @@ class FactBook:
             k = f"mkt:{sym}"
             self.facts[k] = Fact(k, text, vals, [self.src_us(sym, day, pd.Timestamp(df.avail_at.iloc[0]))], "us_overnight")
             keys.append(k)
+        for ds, label, hhmm in (("tx_night", "台指期近月夜盤", "05:00"), ("tx_day", "台指期近月日盤", "13:45")):
+            tx = self.sdk.series(ds, ["TX"])
+            if tx.empty:
+                continue
+            last = tx[tx.date == tx.date.max()].set_index("field").value
+            day = pd.Timestamp(tx.date.max())
+            vals = {f: float(last[f]) for f in ("close", "change", "change_pct") if f in last}
+            if len(vals) < 3:
+                continue
+            src = self._src(f"taifex_{ds}", authority="taifex", url=TAIFEX_REPORT,
+                            name=f"TAIFEX 期貨每日交易行情（{label}）", content_as_of=_ts(day, hhmm))
+            k = f"mkt:{ds.upper()}"
+            self.facts[k] = Fact(k, f"{label}（{day:%m/%d} {'結束' if ds == 'tx_night' else '收盤'}）收 {vals['close']:,.0f}，"
+                                    f"漲跌 {vals['change']:+,.0f}（{vals['change_pct']:+.2f}%）", vals, [src], "futures")
+            keys.append(k)
         return keys
 
-    def stocks(self, screen: pd.DataFrame, codes: list[str]) -> list[str]:
-        """One fact per stock: T-1 traded close (raw, the order price) + indicators from adjusted history."""
+    def stocks(self, screen: pd.DataFrame, codes: list[str], signals: pd.DataFrame | None = None) -> list[str]:
+        """Per stock: `stk:<code>` = T-1 traded close (raw, the order price) + indicators from adjusted history;
+        `chip:<code>` = institutional flows, valuation and monthly revenue (official sources), when available."""
         keys = []
         raw = self.sdk.bars_many(codes, "1d", start=(self.sdk.as_of - pd.Timedelta(days=10)).strftime("%Y-%m-%d"),
                                  adjusted=False)
@@ -138,7 +167,41 @@ class FactBook:
             k = f"stk:{t}"
             self.facts[k] = Fact(k, text, vals, src, "stock", [t])
             keys.append(k)
+            if signals is not None and t in set(signals.code):
+                ck = self._chips(t, r["name"], r["market"], signals.set_index("code").loc[t])
+                if ck:
+                    keys.append(ck)
         return keys
+
+    def _chips(self, t: str, name: str, market: str, g: pd.Series) -> str | None:
+        vals, parts, srcs = {}, [], []
+        if pd.notna(g.get("foreign_net_5d_lots")):
+            for f in ("foreign_net_5d_lots", "foreign_net_20d_lots", "trust_net_5d_lots", "trust_net_20d_lots"):
+                if pd.notna(g.get(f)):
+                    vals[f] = float(g[f])
+            parts.append(f"外資近 5 日 {vals.get('foreign_net_5d_lots', 0):+,.0f} 張、20 日 {vals.get('foreign_net_20d_lots', 0):+,.0f} 張；"
+                         f"投信近 5 日 {vals.get('trust_net_5d_lots', 0):+,.0f} 張、20 日 {vals.get('trust_net_20d_lots', 0):+,.0f} 張")
+            srcs.append(self.src_dataset("inst", market, str(g.get("inst_last_date"))))
+        if pd.notna(g.get("per")) or pd.notna(g.get("pbr")):
+            for f in ("per", "pbr", "dividend_yield", "per_pctile_1y"):
+                if pd.notna(g.get(f)):
+                    vals[f] = float(g[f])
+            parts.append(f"本益比 {vals.get('per', float('nan')):.1f}（近一年第 {vals.get('per_pctile_1y', float('nan')):.0f} 百分位）、"
+                         f"股價淨值比 {vals.get('pbr', float('nan')):.2f}")
+            srcs.append(self.src_dataset("valuation", market, self.sdk.as_of.strftime("%Y-%m-%d")))
+        if pd.notna(g.get("revenue_yoy_pct")):
+            for f in ("revenue_e8", "revenue_yoy_pct", "revenue_mom_pct", "revenue_yoy_3m_avg_pct"):
+                if pd.notna(g.get(f)):
+                    vals[f] = float(g[f])
+            parts.append(f"{g.get('revenue_month')} 營收 {vals.get('revenue_e8', float('nan')):,.1f} 億，年增 "
+                         f"{vals['revenue_yoy_pct']:+.1f}%、月增 {vals.get('revenue_mom_pct', float('nan')):+.1f}%，近 3 月平均年增 "
+                         f"{vals.get('revenue_yoy_3m_avg_pct', float('nan')):+.1f}%")
+            srcs.append(self.src_dataset("revenue", market, self.sdk.as_of.strftime("%Y-%m-%d")))
+        if not vals:
+            return None
+        k = f"chip:{t}"
+        self.facts[k] = Fact(k, f"{t} {name}：" + "；".join(parts), vals, srcs, "chips_fundamentals", [t])
+        return k
 
     def segments(self, screen: pd.DataFrame, segs: list[str]) -> list[str]:
         keys = []

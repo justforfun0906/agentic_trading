@@ -207,7 +207,14 @@ async def db_schema(ctx: ToolContext, a: NoArgs):
                       "Daily TW prices in the DB are raw; get_bars/sdk.bars back-adjust them for splits and stock "
                       "dividends by default (table `splits`). Raw SQL on `bars` is NOT adjusted.",
                       "TW daily: finmind history + official twse/tpex closes (authoritative). "
-                      "US/indices daily and TW 60m: yfinance. TAIEX/TPEX = TW indices; ^TWII also available."]}
+                      "US/indices daily: yfinance. TW 60m: Fugle (regular session). TAIEX/TPEX = TW indices.",
+                      "stock_daily (long: dataset, symbol, date, field, value, avail_at, source): inst = 三大法人 "
+                      "net buy in shares (twse/tpex), valuation = per/pbr/dividend_yield (twse/tpex latest, finmind "
+                      "history), revenue = monthly revenue (date = month start; mops latest with yoy/mom, finmind "
+                      "history), tx_day / tx_night = TAIEX futures near month (taifex). Use get_series / "
+                      "stock_signals or sdk.series(...).",
+                      "etf_holdings: the 30 active ETFs' full holdings (moneydj, latest day only). Use "
+                      "active_etf_holdings / active_share or sdk.etf_holdings()."]}
 
 
 class ScreenArgs(BaseModel):
@@ -248,6 +255,77 @@ async def get_bars(ctx: ToolContext, a: BarsArgs):
     out = _df(df, a.last_n)
     return ToolOutput(out, [{"kind": "bars", "symbol": a.symbol, "tf": a.timeframe,
                              "first": str(df.ts.iloc[0]), "last": str(df.ts.iloc[-1])}])
+
+
+class SeriesArgs(BaseModel):
+    dataset: Literal["inst", "valuation", "revenue", "tx_day", "tx_night"] = Field(
+        description="inst = 三大法人買賣超 (shares); valuation = PER/PBR/yield; revenue = monthly revenue; "
+                    "tx_day / tx_night = TAIEX futures near month, regular / night session")
+    symbols: list[str] = Field(default_factory=list, description="TW codes; ['TX'] for futures; empty = all")
+    fields: list[str] = Field(default_factory=list, description="e.g. ['foreign_net'], ['per'], ['revenue']")
+    last_n_dates: int = Field(20, le=500)
+
+
+@core_tool("get_series", "Daily per-stock datasets (institutional flows, valuation, monthly revenue, TAIEX futures "
+           "day/night). Wide table: one row per date and symbol.", SeriesArgs)
+async def get_series(ctx: ToolContext, a: SeriesArgs):
+    df = await asyncio.to_thread(_sdk(ctx).series, a.dataset, a.symbols or None, a.fields or None)
+    if df.empty:
+        raise LookupError(f"no {a.dataset} data for {a.symbols or 'any symbol'}")
+    keep = sorted(df.date.unique())[-a.last_n_dates:]
+    w = df[df.date.isin(keep)].pivot_table(index=["date", "symbol"], columns="field", values="value").reset_index()
+    src = sorted(df.source.unique())
+    return ToolOutput({"dataset": a.dataset, "sources": src, **_df(w, 400)},
+                      [{"kind": "series", "dataset": a.dataset, "sources": src, "last": str(keep[-1])}])
+
+
+class SignalsArgs(BaseModel):
+    symbols: list[str] = Field(description="TW codes")
+
+
+@core_tool("stock_signals", "Chips, valuation and revenue snapshot per stock: foreign/trust/total net buy over 5 and "
+           "20 days (lots), foreign buy days in 10, PER/PBR/yield and PER percentile over 1y, latest monthly revenue "
+           "with YoY/MoM and 3-month average YoY, and how many active ETFs hold it.", SignalsArgs)
+async def stock_signals(ctx: ToolContext, a: SignalsArgs):
+    from .signals import snapshot
+    df = await asyncio.to_thread(snapshot, _sdk(ctx), a.symbols)
+    return ToolOutput(_df(df, 150), [{"kind": "signals", "symbols": a.symbols}])
+
+
+class EtfArgs(BaseModel):
+    etf: str | None = Field(None, description="Active ETF code, e.g. '00981A'; omit to search by ticker")
+    ticker: str | None = Field(None, description="Which active ETFs hold this TW stock, and how much")
+    top: int = Field(15, le=60)
+
+
+@core_tool("active_etf_holdings", "Holdings of the 30 active ETFs on the organiser's list (latest disclosure): one "
+           "ETF's top holdings, or which ETFs hold a ticker. Shows what other active managers own.", EtfArgs)
+async def active_etf_holdings(ctx: ToolContext, a: EtfArgs):
+    h = await asyncio.to_thread(_sdk(ctx).etf_holdings, a.etf)
+    if h.empty:
+        raise LookupError("no active-ETF holdings stored yet")
+    if a.ticker:
+        h = h[h.code == a.ticker].sort_values("weight", ascending=False)
+        return {"ticker": a.ticker, "n_etfs": int(h.etf.nunique()), **_df(h, 60)}
+    out = h.sort_values(["etf", "weight"], ascending=[True, False]).groupby("etf").head(a.top)
+    return ToolOutput(_df(out, 600), [{"kind": "etf_holdings", "etf": a.etf}])
+
+
+class ActiveShareArgs(BaseModel):
+    weights: dict[str, float] = Field(description="Proposed portfolio: ticker → weight of NAV")
+
+
+@core_tool("active_share", "Active Share of a proposed portfolio against every active ETF's top 15 (contest rule: "
+           "must stay ≥ 15%; two days below = disqualified). Lowest values first.", ActiveShareArgs)
+async def active_share_tool(ctx: ToolContext, a: ActiveShareArgs):
+    from .compliance import active_share
+    from .signals import etf_top15
+    tops = await asyncio.to_thread(etf_top15, _sdk(ctx))
+    if not tops:
+        raise LookupError("no active-ETF holdings stored yet")
+    rows = sorted(({"etf": e, "active_share": round(active_share(a.weights, t), 4)} for e, t in tops.items()),
+                  key=lambda r: r["active_share"])
+    return {"min": rows[0], "n_etfs": len(rows), "rows": rows}
 
 
 class SqlArgs(BaseModel):
