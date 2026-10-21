@@ -78,7 +78,10 @@ class Harness:
 
     # --- prompts ----------------------------------------------------------------------------------------
     def system_prompt(self, spec: AgentSpec, as_of: str, schema_name: str) -> str:
-        fund = settings()["fund"]
+        fund = dict(settings()["fund"])
+        declared = self.bb.get_artifact("strategy_doc", "current")   # the submitted document is the declaration
+        if declared:
+            fund.update({k: declared["content"][k] for k in ("name", "theme", "philosophy")})
         colleagues = "\n".join(f"- `{s.name}`（{s.title}）：{s.role}" for s in self.specs.values() if s.name != spec.name)
         role_file = PROMPTS / f"{spec.name}.md"
         return self.shared_prompt.format(

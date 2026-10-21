@@ -5,6 +5,7 @@
     python -m harness.cli tools                            list core + agent-built tools
     python -m harness.cli day0 --as-of 2026-10-23T20:00:00+08:00 [--tickers 2330,2454]
     python -m harness.cli daily --as-of ...
+    python -m harness.cli strategy-doc                     Director writes the ETF strategy PDF (out/strategy/)
     python -m harness.cli runs | run <id>                  inspect the blackboard
 """
 from __future__ import annotations
@@ -31,6 +32,8 @@ def main():
         w = sub.add_parser(wf)
         w.add_argument("--as-of", default=None)
         w.add_argument("--tickers", default=None)
+    sd = sub.add_parser("strategy-doc")
+    sd.add_argument("--as-of", default=None)
     sub.add_parser("runs")
     r = sub.add_parser("run")
     r.add_argument("id", type=int)
@@ -70,6 +73,9 @@ def main():
         h = Harness()
         coro = day0(h, args.as_of or iso(), tickers) if args.cmd == "day0" else daily(h, args.as_of or iso())
         print(dump(asyncio.run(coro)))
+    elif args.cmd == "strategy-doc":
+        from .workflows import strategy_doc
+        print(dump(asyncio.run(strategy_doc(Harness(), args.as_of or iso()))))
     elif args.cmd == "runs":
         from .blackboard import Blackboard
         for r in Blackboard().recent_runs(20):

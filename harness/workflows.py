@@ -6,7 +6,9 @@ import json
 import logging
 
 from .agent import AgentResult, Harness
-from .config import settings
+import yaml
+
+from .config import ROOT, code_version, path, settings
 
 log = logging.getLogger(__name__)
 
@@ -126,6 +128,84 @@ async def daily(h: Harness, as_of: str) -> dict:
         h.bb.end_run(run_id, "ok")
     except Exception as e:
         log.exception("daily failed")
+        summary["error"] = str(e)
+        h.bb.end_run(run_id, "failed")
+    return summary
+
+
+STRATEGY_TASK = """撰寫本基金要繳交給主辦單位的「ETF 投資策略說明文件」（StrategyDoc）。
+主辦單位會在初賽期間比對我們每天的交易，是否與文件宣告的投資主題、理念與主要選股因子有合理關聯；長期偏離會被要求
+改善，甚至取消資格。所以只能寫系統**真的會做**的事（見背景資料的 system_facts），不要承諾做不到的事。
+
+格式規則（程式會檢查，不符會退回）：
+- name：以「主動」開頭、20 字內、只能用中文或英文字母（不可有數字或符號）。
+- theme：一句話、50 字內（含標點）。
+- philosophy：100–300 字（含標點），建議 220–290 字；說明為何選此主題、投資邏輯（選股、權重、輪動、風控）與追求的目標。
+- selection_factors：3–7 項，每項寫具體因子與「怎麼用」；尚未上線的資料源可以寫「預計於初賽期間納入」。
+- portfolio_rules：3–8 條具體、有數字的建構與風控紀律，必須與 system_facts 的規則一致。
+內容只能描述 system_facts 列出的機制與資料；data_planned_in_prelims 的項目在理念與因子中都要明確寫成「預計納入」，
+不可寫成已在使用；也不要寫 system_facts 沒有的方法（例如波動度加權、停損比例、目標報酬數字）。
+不要寫內部工具或程式名稱（讀者是主辦單位），也不要自行加上 system_facts 沒有的條件式承諾（例如「平時零配置」）。
+selection_factors 要有一項列出 data_planned_in_prelims，並寫明「預計於初賽期間納入」。
+請用你自己的話撰寫。不需要查市場資料；若引用任何數字，必須來自工具結果或 system_facts。"""
+
+
+def strategy_facts() -> dict:
+    """What the system actually does, so the declared strategy can't promise more than the code delivers."""
+    cfg, fund = settings(), settings()["fund"]
+    seg = {k: len(v) for k, v in yaml.safe_load(path("segments").read_text()).items()}
+    return {
+        "fund_name_draft": fund["name"],
+        "system_facts": {
+            "universe": "官方 150 檔；依次產業分類 " + json.dumps(seg, ensure_ascii=False),
+            "ai_segments": [k for k in seg if k not in cfg["screen"]["ai_segments_exclude"]],
+            "defensive_segments": cfg["screen"]["defensive_segments"],
+            "never_bought": "off_theme（塑化、鋼鐵、航運、水泥等非主題類股）不會買進",
+            "uptrend_screen": ("新買進只能來自分析名單：收盤 > MA50、MA20 > MA50、MA50 較 10 日前上升、"
+                               "20 日平均成交值 ≥ 3 億的 AI 供應鏈與防禦股，加上核心權值股 "
+                               f"{cfg['screen']['core_exempt']}"),
+            "sleeves": ("核心（台積電與流動性佳的 AI 龍頭）/ 衛星（動能最強的 AI 次產業）/ 防禦（金融、電信與民生必需）/ "
+                        "現金；各部位的比例區間由主管 Agent 依市場 regime（risk_on / neutral / risk_off）決定，"
+                        "市場轉弱時提高防禦與現金"),
+            "process": ("主管 Agent 依總經、美股與費半、次產業輪動決定各部位方向與比例；看多與看空研究員 Agent 對名單內"
+                        "每檔撰寫報告；交易員 Agent 決定持股權重並為每檔寫下 thesis 與監控條件；哨兵 Agent 每日比對新資料"
+                        "與 thesis，重大變化才觸發調整；所有數字來自記錄在案的工具呼叫"),
+            "data_now": "台股 60 分/日/週 K 價量、美股指數與 AI 個股（NVDA、AMD、AVGO、MU、TSM ADR 等）、美債殖利率、匯率",
+            "data_planned_in_prelims": "三大法人買賣超、月營收（11/10 前公布）、第三季財報（11/14 前）、本益比、研究報告評等與 EPS 修正、新聞",
+            "targets_soft": fund["guidance"],
+            "hard_limits": "持股 20–30 檔、現金 0–25%、台積電 ≤ 25%、其他個股 ≤ 10%、整張、只做多、"
+                           "對每檔主動式 ETF 前 15 大持股的 Active Share ≥ 15%",
+            "ai_sleeves_min": "核心 + 衛星合計 ≥ 60%",
+        }}
+
+
+async def strategy_doc(h: Harness, as_of: str) -> dict:
+    """Director writes the ETF strategy document; code validates it, renders the PDF and checks it reads back."""
+    from .schemas import StrategyDoc
+    from .strategy_pdf import check_pdf, render
+    run_id = h.start_run("strategy_doc", as_of)
+    summary: dict = {"run_id": run_id}
+    try:
+        d = await h.run_agent("director", STRATEGY_TASK, run_id, context=strategy_facts(), schema="StrategyDoc")
+        if d.status != "ok":
+            raise RuntimeError(f"director failed: {d.result}")
+        doc = StrategyDoc.model_validate(d.result)
+        team = settings()["team_id"]
+        team_label = "" if str(team).endswith("XXX") else team
+        out = ROOT / settings()["paths"]["strategy_dir"] / f"ETF投資策略說明文件_{team_label or 'TEAM'}_{as_of[:10]}.pdf"
+        ref = f"run #{run_id} / agent run #{d.agent_run_id} / {code_version()}"
+        render(doc, out, team_label, as_of, ref)
+        chk = check_pdf(out, doc)
+        if not all(chk["fields_found"].values()) or chk["ink_ratio"] < 0.005:
+            raise RuntimeError(f"rendered PDF failed the read-back check: {chk}")
+        h.bb.put_artifact(run_id, "director", "strategy_doc", "current",
+                          {**doc.model_dump(mode="json"), "pdf": str(out), "check": chk, "team_label": team_label,
+                           "generated_ref": ref})
+        summary.update({"pdf": str(out), "check": chk, "doc": doc.model_dump(mode="json"),
+                        "tokens": [d.usage.input_tokens, d.usage.output_tokens]})
+        h.bb.end_run(run_id, "ok")
+    except Exception as e:
+        log.exception("strategy_doc failed")
         summary["error"] = str(e)
         h.bb.end_run(run_id, "failed")
     return summary

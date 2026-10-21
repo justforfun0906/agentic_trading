@@ -6,7 +6,7 @@ Run from the repo root with the harness venv:  .venv-linux/bin/python discord_bo
 - Attach a DataPack JSON (any message): validated, saved to data/datapacks/, summarised.
 - `!provide <id> [public]` + files or text: answers an agent's data request (stored as data in the doc store).
 - `!upload [public] [tickers...]` + files: adds research reports / data to the doc store.
-- `!status`, `!summary [run_id]`, `!requests`, `!dplan [date]`, `!datapack`, `!here`, `!reset`, `!help`.
+- `!status`, `!summary [run_id]`, `!requests`, `!dplan [date]`, `!strategy`, `!datapack`, `!here`, `!reset`, `!help`.
 - Background: posts new data requests, finished day0/daily summaries and new D-Plan files to the `!here` channel.
 
 Humans supply data only. Nothing said to the bot reaches the decision agents as an opinion.
@@ -52,7 +52,7 @@ HELP = """**Agent 基金經理人 · 管家**
 - `!upload [public] [代號...]` + 附檔：新增研究報告或資料
   （預設 restricted：全文不送進 LLM，只用標題等資訊；確認授權後才加 `public`）
 - `!status` 系統狀態　`!summary [run]` 流程摘要　`!requests` 待補資料
-- `!dplan [日期]` 取得 D-Plan　`!datapack` 最新 DataPack　`!here` 設為通知頻道　`!reset` 清除對話"""
+- `!dplan [日期]` 取得 D-Plan　`!strategy` 策略說明文件 PDF　`!datapack` 最新 DataPack　`!here` 設為通知頻道　`!reset` 清除對話"""
 
 
 def load_state() -> dict:
@@ -116,7 +116,8 @@ class ConciergeBot(discord.Client):
             r = concierge.latest_workflow_run(self.h)
             self.state["last_run_id"] = r["id"] if r else 0
             self.state["dplans"] = [p.name for p in concierge.dplan_files()]
-            save_state(self.state)
+        self.state.setdefault("strategy_pdfs", [])
+        save_state(self.state)
 
     async def setup_hook(self):
         self.loop.create_task(self.watch())
@@ -157,6 +158,12 @@ class ConciergeBot(discord.Client):
             if p.name not in self.state.setdefault("dplans", []):
                 await send(ch, f"📄 新的 D-Plan：`{p.name}`（請上傳後台並按「送出」）", file=discord.File(p))
                 self.state["dplans"].append(p.name)
+                save_state(self.state)
+        for p in concierge.strategy_files():
+            if p.name not in self.state["strategy_pdfs"]:
+                await send(ch, f"📑 新的 ETF 投資策略說明文件：`{p.name}`（請到後台「文件繳交」上傳）",
+                           file=discord.File(p))
+                self.state["strategy_pdfs"].append(p.name)
                 save_state(self.state)
 
     # --- messages -------------------------------------------------------------------------------------
@@ -200,6 +207,12 @@ class ConciergeBot(discord.Client):
                 await self.handle_summary(message, rest.strip())
             elif cmd == "!dplan":
                 await self.handle_dplan(message, rest.strip())
+            elif cmd == "!strategy":
+                files = concierge.strategy_files()
+                if files:
+                    await message.reply(f"`{files[-1].name}`（請到後台「文件繳交」上傳）", file=discord.File(files[-1]))
+                else:
+                    await message.reply("還沒有 ETF 投資策略說明文件。")
             elif cmd == "!datapack":
                 dp = datapack.latest()
                 await send(message.channel, concierge.datapack_text(dp, *datapack.validate(dp), "saved") if dp

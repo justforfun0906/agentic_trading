@@ -88,6 +88,11 @@ def dplan_files() -> list:
     return sorted(d.glob("D-Plan_*.json")) if d.exists() else []
 
 
+def strategy_files() -> list:
+    d = ROOT / settings()["paths"]["strategy_dir"]
+    return sorted(d.glob("*.pdf"), key=lambda p: p.stat().st_mtime) if d.exists() else []
+
+
 def datapack_text(dp: dict, errors: list[str], warnings: list[str], saved: str | None) -> str:
     s = datapack.summary(dp)
     out = [("✅ DataPack 已存檔" if saved else "❌ DataPack 無法使用") + f"：trade_date **{s['trade_date']}**，"

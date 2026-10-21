@@ -51,6 +51,49 @@ class DirectionReport(BaseModel):
         return self
 
 
+# --- ETF strategy document (organiser format v1: name ≤20 字, theme ≤50 字, philosophy 100–300 字) ------------
+def doc_len(text: str) -> int:
+    """Characters as the organiser counts 字: everything except whitespace."""
+    return len("".join(text.split()))
+
+
+class SelectionFactor(BaseModel):
+    category: Literal["動能/技術面", "基本面", "估值", "籌碼", "事件/資訊", "產業輪動", "風險控管"]
+    factors: str = Field(description="具體因子，例如「20/60 日報酬、均線趨勢、成交值」")
+    how_used: str = Field(description="此因子在選股或權重決策中怎麼用（一兩句，必須是系統真的會做的事）")
+
+
+class StrategyDoc(BaseModel):
+    name: str = Field(description="ETF 名稱：以「主動」開頭，20 字內，只能用中文或英文字母")
+    theme: str = Field(description="ETF 投資主題：一句話，50 字內（含標點）")
+    philosophy: str = Field(description="ETF 投資理念：100–300 字（含標點），說明為何選此主題、投資邏輯與目標")
+    selection_factors: list[SelectionFactor] = Field(min_length=3, max_length=7,
+                                                     description="附錄：主要選股因子（主辦單位會比對交易與因子的關聯）")
+    portfolio_rules: list[str] = Field(min_length=3, max_length=8,
+                                       description="附錄：投資組合建構與風控紀律（具體數字，與實際規則一致）")
+    evidence: Evidence = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _format(self):
+        from .llm import to_traditional   # the organiser sees the converted text, so check that
+        import re
+        name, theme, phil = (to_traditional(x).strip() for x in (self.name, self.theme, self.philosophy))
+        errs = []
+        if not name.startswith("主動"):
+            errs.append("name must start with 主動")
+        if doc_len(name) > 20:
+            errs.append(f"name is {doc_len(name)} 字 (max 20)")
+        if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z ]+", name):
+            errs.append("name may contain only Chinese characters and English letters (no digits or symbols)")
+        if doc_len(theme) > 50:
+            errs.append(f"theme is {doc_len(theme)} 字 (max 50, counting punctuation)")
+        if not 100 <= doc_len(phil) <= 300:
+            errs.append(f"philosophy is {doc_len(phil)} 字 (must be 100–300, counting punctuation)")
+        if errs:
+            raise ValueError("; ".join(errs))
+        return self
+
+
 # --- Bull / Bear -----------------------------------------------------------------------------------------
 class Argument(BaseModel):
     point: str
@@ -141,6 +184,6 @@ class Answer(BaseModel):
 
 
 SCHEMAS: dict[str, type[BaseModel]] = {
-    "DirectionReport": DirectionReport, "StockView": StockView, "Portfolio": Portfolio,
+    "DirectionReport": DirectionReport, "StrategyDoc": StrategyDoc, "StockView": StockView, "Portfolio": Portfolio,
     "TradeDecision": TradeDecision, "SentinelReport": SentinelReport, "Answer": Answer,
 }
