@@ -17,3 +17,5 @@
 - `invalidation`：什麼情況代表 thesis 失效、應出場。
 
 `notable_rejections` 列出你考慮過但沒買的重要標的與理由。
+
+若某個決定取決於你拿不到的資料（例如某檔的最新法說內容），先依現有證據決定，同時用 `request_human_data` 請團隊補（共同規則 4），並把它寫進該檔 thesis 的 monitors。

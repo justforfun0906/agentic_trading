@@ -331,11 +331,13 @@ def stock_brief(h: Harness, rows: list[dict], call_id: int, r: dict, signals: di
                  "不必重算。只在需要額外資料時才呼叫工具。"
                  + ("" if docs.count() else "研究報告/新聞庫目前是空的，不必 search_docs。")
                  + "uploaded_research 是團隊上傳資料的索引（評等、目標價、預估上修/下修）；要引用其中的數字，"
-                   "先呼叫 ticker_docs 取得 call 編號。"),
+                   "先呼叫 ticker_docs 取得 call 編號。human_data 是向團隊要過的資料：supplied 已提供（note 寫了 doc 編號，"
+                   "用 read_doc 讀），pending 還在等，不要重複要。"),
         "stock": r,
         "chips_valuation_revenue": signals,
         "supply_chain": supply_digest(h, r["code"]),
         "uploaded_research": docs.for_ticker(r["code"], since=(now_tpe() - timedelta(days=120)).date().isoformat()),
+        "human_data": h.bb.requests_for(r["code"]),
         "segment_peers": {"n": len(peers), "median_r20": median(x["r20"] for x in peers) if peers else None,
                           "median_r60": median(x["r60"] for x in peers if x.get("r60") is not None) if peers else None,
                           "share_uptrend": sum(x["uptrend"] for x in peers) / len(peers) if peers else None,

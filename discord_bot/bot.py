@@ -55,7 +55,7 @@ RATING_ZH = {"buy": "買進", "outperform": "優於大盤", "neutral": "中立",
 HELP = """**Agent 基金經理人 · 管家**
 - `@我 <問題>`、私訊或 `!ask <問題>`：查詢團隊今天的工作（唯讀，不提供投資意見）
 - 直接附上 **DataPack JSON**（也可搭配 `!provide` / `!upload`）：驗證並存檔
-- `!provide <編號> [public]` + 附檔或文字：回覆 Agent 的補充資料請求
+- `!provide <編號> [public]` + 附檔或文字：回覆 Agent 的補充資料請求　`!dismiss <編號> [原因]` 拿不到就關閉
 - `!upload [public] [代號...] [備註]` + 附檔：主動提供券商報告、逐字稿、預估 Excel（私訊或 @我 附檔也可以）
   自動判斷類型、券商、日期、標的、評等、目標價、預估數字並歸檔
   （預設 restricted：全文不送進 LLM，Agent 只看到上述欄位；確認授權後才加 `public`）
@@ -166,11 +166,14 @@ class ConciergeBot(discord.Client):
         ch = self.get_channel(ch_id) if ch_id else None
         if ch is None:
             return
-        for r in concierge.pending_requests(self.h):
-            if r["status"] != "open":
-                continue
-            await send(ch, request_text(r))
-            self.h.bb.set_human_request(r["id"], "notified")
+        new = [r for r in concierge.pending_requests(self.h) if r["status"] == "open"]
+        if new:
+            # one message per pass: a Bull/Bear fan-out can raise several at once
+            tags = " ".join(f"<@{u}>" for u in sorted(ALLOWED_USERS))
+            head = f"{tags}\n📥 **Agent 需要補充資料（{len(new)} 件）**：取得後用 `!provide <編號>` 附上檔案或文字回覆。"
+            await send(ch, head + "\n\n" + "\n\n".join(map(request_text, new)))
+            for r in new:
+                self.h.bb.set_human_request(r["id"], "notified")
         done = self.h.bb._all("SELECT id FROM runs WHERE kind IN ('day0','daily') AND status NOT IN ('running', 'cancelled') AND id > ? "
                               "ORDER BY id", (self.state["last_run_id"],))
         for r in done:
@@ -271,6 +274,8 @@ class ConciergeBot(discord.Client):
                 dp = datapack.latest()
                 await send(message.channel, concierge.datapack_text(dp, *datapack.validate(dp), "saved") if dp
                            else "尚未上傳 DataPack。", message)
+            elif cmd == "!dismiss":
+                await self.handle_dismiss(message, rest)
             elif cmd == "!ops":
                 await send(message.channel, await asyncio.to_thread(ops.status_text), message)
             elif cmd == "!run":
@@ -469,6 +474,20 @@ class ConciergeBot(discord.Client):
                                              restricted=not public, fields={}, note=note)
             lines.append("分類有誤可用 `!retag <doc編號> [report|transcript|estimates|data] [代號...]` 修正。")
         await send(message.channel, "\n".join(lines), message)
+
+    async def handle_dismiss(self, message: discord.Message, rest: str):
+        """Close a request the team can't or won't fill; the agent is told so it stops waiting for it."""
+        if not await self.check_uploader(message):
+            return
+        m = re.match(r"#?(\d+)\s*(.*)", rest.strip(), re.S)
+        req = self.h.bb.get_human_request(int(m.group(1))) if m else None
+        if req is None:
+            await message.reply("用法：`!dismiss <編號> [原因]`")
+            return
+        reason = m.group(2).strip() or "團隊無法取得"
+        self.h.bb.set_human_request(req["id"], "dismissed")
+        self.h.bb._exec("UPDATE human_requests SET note=? WHERE id=?", (f"未提供：{reason}", req["id"]))
+        await message.reply(f"已關閉請求 #{req['id']}（{reason}）。")
 
     async def handle_run(self, message: discord.Message, what: str):
         """Start a scheduled job now. Starting a run is operations, not a decision: the agents still decide."""

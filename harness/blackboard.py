@@ -7,9 +7,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from datetime import timedelta
 from typing import Any
 
-from .config import iso, path
+from .config import iso, now_tpe, path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -47,6 +48,10 @@ class Blackboard:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(human_requests)")}
+        for c in ("note", "fulfilled_at"):    # added after the table existed
+            if c not in cols:
+                self.conn.execute(f"ALTER TABLE human_requests ADD COLUMN {c} TEXT")
         self.lock = threading.Lock()
 
     def _exec(self, sql: str, params=()) -> int:
@@ -150,6 +155,17 @@ class Blackboard:
     def human_requests(self, status: str | None = "open") -> list[dict]:
         return self._all("SELECT * FROM human_requests WHERE (? IS NULL OR status=?) ORDER BY id", (status, status))
 
+    def requests_for(self, ticker: str, days: int = 30) -> dict:
+        """Data the team supplied for one stock (and what is still pending), for the Bull/Bear brief."""
+        since = (now_tpe() - timedelta(days=days)).isoformat()
+        rows = self._all("SELECT id, agent, what, status, note, fulfilled_at, created_at FROM human_requests "
+                         "WHERE tickers LIKE ? AND created_at >= ? ORDER BY id", (f'%"{ticker}"%', since))
+        return {"supplied": [{k: r[k] for k in ("id", "what", "note", "fulfilled_at")} for r in rows
+                             if r["status"] == "fulfilled"],
+                "unavailable": [{k: r[k] for k in ("id", "what", "note")} for r in rows if r["status"] == "dismissed"],
+                "pending": [{k: r[k] for k in ("id", "agent", "what", "created_at")} for r in rows
+                            if r["status"] in ("open", "notified")]}
+
     def get_human_request(self, req_id: int) -> dict | None:
         rows = self._all("SELECT * FROM human_requests WHERE id=?", (req_id,))
         return rows[0] if rows else None
@@ -160,7 +176,11 @@ class Blackboard:
         if req is None:
             raise KeyError(f"no human request #{req_id}")
         self.set_human_request(req_id, "fulfilled")
-        self.post_message(req["run_id"], "operator", req["agent"], f"資料已提供（request #{req_id}）", note)
+        self._exec("UPDATE human_requests SET note=?, fulfilled_at=? WHERE id=?", (note, iso(), req_id))
+        if not json.loads(req["tickers"] or "[]"):
+            # stock-specific data reaches the right Bull/Bear run through its brief (human_data); a message would
+            # be read by whichever of the parallel runs starts first
+            self.post_message(req["run_id"], "operator", req["agent"], f"資料已提供（request #{req_id}）", note)
         return req
 
     def set_human_request(self, req_id: int, status: str = "notified"):

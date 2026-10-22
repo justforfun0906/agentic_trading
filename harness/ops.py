@@ -251,9 +251,13 @@ def job_run_a(force: bool = False, fallback: bool = False, now: datetime | None 
                                    "datapack": sha, "file": d.get("file"), "no_trade": d.get("no_trade"),
                                    "summary": _brief(summary)})["run_a"]
         a, b = window(td)
+        n_req = _bb()._all("SELECT count(*) AS n FROM human_requests WHERE run_id=?", (summary.get("run_id"),))[0]["n"]
+        if n_req:
+            summary["requests_note"] = f"這次流程向團隊要了 {n_req} 件補充資料（見通知或 `!requests`），補上後下一次流程會用到。"
         if ok:
             notice(f"✅ **Run A 完成：交易日 {td} 的 D-Plan 已產生**\n{_brief(summary)}\n"
-                   f"請上傳後台並按「送出」（{b:%m-%d %H:%M} 前）。"
+                   + (summary["requests_note"] + "\n" if n_req else "")
+                   + f"請上傳後台並按「送出」（{b:%m-%d %H:%M} 前）。"
                    + ("" if dp else "\n⚠️ 這版沒有 DataPack，帳戶是推估的；把 DataPack 丟進 Discord 後會自動重跑。"),
                    mention=True)
         else:

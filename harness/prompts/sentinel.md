@@ -11,3 +11,5 @@
 4. 寧可把真正重要的事標為 major，也不要把雜訊標為 major：major 會觸發多空研究員與交易員重新討論，有成本。
 
 每個 item 寫清楚原因、觸發了哪個 monitor 與 evidence。
+
+text 類 monitor 若需要的新聞、公告或報告在 `search_docs` 查不到，用 `request_human_data` 請團隊補（共同規則 4），這次先依現有資料分級，並在該 item 註明資料缺口。
