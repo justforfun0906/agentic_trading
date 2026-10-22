@@ -152,6 +152,19 @@ class Blackboard:
         return self._exec("INSERT INTO human_requests(run_id, agent, what, why, tickers, created_at) "
                           "VALUES (?,?,?,?,?,?)", (run_id, agent, what, why, _j(tickers or []), iso()))
 
+    def request_data(self, run_id, agent, what, why, tickers, per_run_cap: int = 6) -> tuple[int | None, str]:
+        """add_human_request with the checks agents need: a near-duplicate of a pending request (parallel Bull/Bear
+        runs ask for the same thing) returns that one; a run asks for at most `per_run_cap`."""
+        from difflib import SequenceMatcher
+        tickers = list(tickers or [])
+        for r in self._all("SELECT id, agent, what, tickers, status FROM human_requests WHERE status IN ('open', 'notified')"):
+            if set(json.loads(r["tickers"] or "[]")) == set(tickers) and SequenceMatcher(None, r["what"], what).ratio() > 0.6:
+                return r["id"], f"already requested (#{r['id']} by {r['agent']}, {r['status']})"
+        n = self._all("SELECT count(*) AS n FROM human_requests WHERE run_id IS ? AND agent=?", (run_id, agent))[0]["n"]
+        if n >= per_run_cap:
+            return None, "limit reached for this run"
+        return self.add_human_request(run_id, agent, what, why, tickers), "sent"
+
     def human_requests(self, status: str | None = "open") -> list[dict]:
         return self._all("SELECT * FROM human_requests WHERE (? IS NULL OR status=?) ORDER BY id", (status, status))
 

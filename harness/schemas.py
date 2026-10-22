@@ -29,6 +29,18 @@ class DefensivePlan(BaseModel):
     reason: str
 
 
+class DataGap(BaseModel):
+    what: str = Field(description="Exact data to obtain: source, title or dataset, period, format")
+    why: str = Field(description="Which judgement it would change")
+    tickers: list[str] = Field(default_factory=list)
+
+
+DATA_GAPS = Field(default_factory=list, description=(
+    "Missing data that would change your conclusion and that no tool provides (e.g. a broker's EPS estimate, an "
+    "earnings-call transcript, product prices). Each entry becomes a request to the team on Discord; the data "
+    "shows up in later runs. Empty when nothing important is missing. At most 2, the most important."))
+
+
 class DirectionReport(BaseModel):
     regime: Literal["risk_on", "neutral", "risk_off"]
     stance: Literal["aggressive", "neutral", "defensive"]
@@ -40,6 +52,7 @@ class DirectionReport(BaseModel):
     cash_range: Range
     change_triggers: list[str] = Field(description="Observable conditions that would change this direction")
     evidence: Evidence
+    data_gaps: list[DataGap] = DATA_GAPS
 
     @model_validator(mode="after")
     def _ranges(self):
@@ -130,6 +143,7 @@ class StockView(BaseModel):
     arguments: list[Argument] = Field(min_length=1)
     strongest_counterpoint: str = Field(description="The best argument against your own side")
     what_would_change_my_mind: str
+    data_gaps: list[DataGap] = DATA_GAPS
 
 
 # --- Trader ----------------------------------------------------------------------------------------------
@@ -163,6 +177,7 @@ class Portfolio(BaseModel):
     cash_target: float = Field(ge=0, le=0.25)
     rationale: str
     notable_rejections: list[dict] = Field(default_factory=list, description="[{ticker, reason}]")
+    data_gaps: list[DataGap] = DATA_GAPS
 
     @model_validator(mode="after")
     def _sum(self):
@@ -181,6 +196,7 @@ class TradeDecision(BaseModel):
     thesis_updates: list[dict] = Field(default_factory=list, description="[{ticker, thesis}] new/updated theses")
     rationale: str
     evidence: Evidence = Field(default_factory=list)
+    data_gaps: list[DataGap] = DATA_GAPS
 
 
 # --- Sentinel --------------------------------------------------------------------------------------------
@@ -195,6 +211,7 @@ class ChangeItem(BaseModel):
 class SentinelReport(BaseModel):
     items: list[ChangeItem]
     summary: str
+    data_gaps: list[DataGap] = DATA_GAPS
 
 
 # --- generic (Quant, Concierge, ad-hoc requests) ---------------------------------------------------------

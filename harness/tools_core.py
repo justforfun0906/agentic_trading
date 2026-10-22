@@ -87,20 +87,11 @@ class HumanDataArgs(BaseModel):
            "e.g. a specific broker report. Humans only supply data, never opinions. Don't wait for it in this run.",
            HumanDataArgs)
 async def request_human_data(ctx: ToolContext, a: HumanDataArgs):
-    from difflib import SequenceMatcher
-    bb = ctx.harness.bb
-    pending = bb._all("SELECT id, agent, what, tickers, status FROM human_requests WHERE status IN ('open', 'notified')")
-    for r in pending:   # 37 Bull/Bear runs in parallel would otherwise ask for the same thing many times
-        same_tickers = set(json.loads(r["tickers"] or "[]")) == set(a.tickers)
-        if same_tickers and SequenceMatcher(None, r["what"], a.what).ratio() > 0.6:
-            return {"request_id": r["id"], "status": f"already requested (#{r['id']} by {r['agent']}, {r['status']}); "
-                                                     "not sent again. Continue with the data you have."}
-    mine = bb._all("SELECT count(*) AS n FROM human_requests WHERE run_id=? AND agent=?", (ctx.run_id, ctx.agent.name))
-    if mine and mine[0]["n"] >= 6:
-        return {"request_id": None, "status": "limit reached for this run: keep only the most important requests"}
-    rid = bb.add_human_request(ctx.run_id, ctx.agent.name, a.what, a.why, a.tickers)
-    return {"request_id": rid, "status": "sent: the team gets a Discord notice. Don't wait for it; finish this task "
-                                         "with the data you have and note the gap."}
+    rid, how = ctx.harness.bb.request_data(ctx.run_id, ctx.agent.name, a.what, a.why, a.tickers)
+    if how == "sent":
+        return {"request_id": rid, "status": "sent: the team gets a Discord notice. Don't wait for it; finish this "
+                                             "task with the data you have and note the gap."}
+    return {"request_id": rid, "status": f"{how}: not sent again. Continue with the data you have."}
 
 
 class RunsArgs(BaseModel):

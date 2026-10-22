@@ -104,6 +104,7 @@ class Harness:
         ctx = ToolContext(self, spec, run_id, ar_id, depth, as_of)
 
         tools = self.registry.for_agent(spec)
+        names = {t.name for t in tools}
         finish = {"type": "function", "function": {
             "name": "finish", "description": f"Submit your final result ({schema_name}). Ends your turn.",
             "parameters": inline_refs(model_cls.model_json_schema())}}
@@ -121,12 +122,22 @@ class Harness:
         usage, n_tools, status, result = Usage(), 0, "failed", None
         deadline = time.monotonic() + spec.timeout_s
         try:
+            ask = [t for t in tool_specs if t["function"]["name"] == "request_human_data"]
+            last_call = False
             for step in range(spec.max_steps):
                 force = (step >= spec.max_steps - 2 or n_tools >= spec.max_tool_calls
                          or deadline - time.monotonic() < 90)
-                comp = await self.llm.complete(
-                    spec.tier, messages, [finish] if force else tool_specs,
-                    {"type": "function", "function": {"name": "finish"}} if force else None)
+                hard = step >= spec.max_steps - 1 or deadline - time.monotonic() < 60
+                if force and not hard and ask and not last_call:
+                    # out of budget: one turn that may still ask the team for missing data, then finish
+                    last_call = True
+                    messages.append({"role": "user", "content": "工具預算已用完。若有影響結論的資料缺口，現在用 "
+                                     "`request_human_data` 提出（可與 `finish` 同時呼叫）；否則直接呼叫 `finish`。"})
+                    tools, choice = [finish, *ask], None
+                else:
+                    tools = [finish] if force else tool_specs
+                    choice = {"type": "function", "function": {"name": "finish"}} if force else None
+                comp = await self.llm.complete(spec.tier, messages, tools, choice)
                 usage.add(comp.usage)
                 messages.append(comp.message)
                 if not comp.tool_calls:
@@ -135,7 +146,7 @@ class Harness:
 
                 others = [c for c in comp.tool_calls if c["name"] != "finish"]
                 outs = await asyncio.gather(*(self.registry.call(ctx, c["name"], c["arguments"]) for c in others))
-                n_tools += len(others)
+                n_tools += sum(c["name"] != "request_human_data" for c in others)   # asking is never rationed
                 for c, (_, text, _) in zip(others, outs):
                     messages.append({"role": "tool", "tool_call_id": c["id"], "content": text})
 
@@ -157,6 +168,11 @@ class Harness:
             result = {"error": f"{type(e).__name__}: {e}"}
             status = "failed"
         self.bb.end_agent_run(ar_id, status, result, usage, n_tools)
+        if status == "ok" and isinstance(result, dict) and result.get("data_gaps") and "request_human_data" in names:
+            for g in result["data_gaps"][:2]:   # declared gaps become requests to the team (code files them)
+                tickers = g.get("tickers") or ([result["ticker"]] if result.get("ticker") else [])
+                rid, how = self.bb.request_data(run_id, name, g["what"], g["why"], tickers)
+                log.info("%s#%s data gap → request %s (%s)", name, ar_id, rid, how)
         if status == "ok":
             log.info("%s#%s ok (%d llm calls, %d tools, %d/%d tok)", name, ar_id, usage.calls, n_tools,
                      usage.input_tokens, usage.output_tokens)
