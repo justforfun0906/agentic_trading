@@ -39,6 +39,9 @@ BROKERS = {
     "Mizuho": ["Mizuho", "瑞穗"], "TrendForce": ["TrendForce", "集邦"], "CMoney": ["CMoney"],
 }
 
+BROKER_PARENT = {"永豐": "2890", "凱基": "2883", "元大": "2885", "富邦": "2881", "國泰": "2882", "兆豐": "2886",
+                 "第一金": "2892", "華南永昌": "2880", "玉山": "2884", "中信": "2891", "台新": "2887", "元富": "2885"}
+
 RATINGS = [  # (normalised, words); checked in this order, so "強力買進" wins over "買進"
     ("buy", ["強力買進", "買進", "買入", "Strong Buy", "Buy", "Accumulate", "Add"]),
     ("outperform", ["增加持股", "優於大盤", "加碼", "Outperform", "Overweight", "Trading Buy"]),
@@ -320,11 +323,14 @@ def sheet_rows(p: Path) -> list[tuple[str, list[list]]]:
 
 def classify(p: Path, text: str, note: str = "", tickers: list[str] | None = None) -> dict:
     """Fields for the doc store. `tickers` given by the uploader come first."""
-    found = tickers_in(note + "\n" + text)
-    tks = list(dict.fromkeys([*(tickers or []), *found]))
-    kind = doc_type(p.name, note, text, p.suffix.lower())
     title = title_of(text, p.name)
-    in_title = [c for c in tickers_in(title + "\n" + Path(p.name).stem) if c in tks]
+    who = broker(text, p.name)
+    in_title = tickers_in(title + "\n" + Path(p.name).stem + "\n" + note)
+    found = [c for c in tickers_in(note + "\n" + text) if c != BROKER_PARENT.get(who) or c in in_title]
+    # the uploader's codes, then what the title / file name names, then the rest by mentions
+    tks = list(dict.fromkeys([*(tickers or []), *[c for c in in_title if c in found], *found]))
+    in_title = [c for c in in_title if c in tks]
+    kind = doc_type(p.name, note, text, p.suffix.lower())
     # single-company document: the uploader's one ticker, else the one in the title, else the only one found
     default = (tickers[0] if tickers and len(tickers) == 1 else in_title[0] if len(in_title) == 1
                else tks[0] if len(tks) == 1 else None)
@@ -334,11 +340,12 @@ def classify(p: Path, text: str, note: str = "", tickers: list[str] | None = Non
         est = estimates_from_rows(markdown_rows(text), default)
     if est and kind == "data":
         kind = "estimates"
-    meta = {"doc_type": kind, "type_label": TYPES[kind], "broker": broker(text, p.name),
+    meta = {"doc_type": kind, "type_label": TYPES[kind], "broker": who,
             "published": published(p.name, note + "\n" + text), "tickers": tks,
             "title": title, "note": note or None}
-    if kind in ("report", "estimates"):
-        meta |= {"rating": rating(text), "target_price": target_price(text)}
+    if kind in ("report", "estimates") and default:
+        # a headline rating / target price only means something for a single-company report
+        meta |= {"rating": rating(text), "target_price": target_price(text), "rated_ticker": default}
     if est:
         # one value per (ticker, item, period): the first table wins (front-page summaries come first)
         seen, uniq = set(), []
@@ -348,4 +355,9 @@ def classify(p: Path, text: str, note: str = "", tickers: list[str] | None = Non
                 seen.add(k)
                 uniq.append(e)
         meta["estimates"] = uniq
+    # the report's subject when it is outside the 150 (e.g. '8086_TT_…' with peers 3105/4991 in the list)
+    subj = re.search(r"(?<!\d)(\d{4})(?!\d)", Path(p.name).stem + " " + title)
+    if subj and subj.group(1) not in _names() and not subj.group(1).startswith(("19", "20")):
+        meta["subject_code"] = subj.group(1)
+        meta["subject_in_universe"] = False
     return {k: v for k, v in meta.items() if v not in (None, [], "")}

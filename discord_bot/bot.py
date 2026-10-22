@@ -53,7 +53,7 @@ RATING_ZH = {"buy": "買進", "outperform": "優於大盤", "neutral": "中立",
 
 HELP = """**Agent 基金經理人 · 管家**
 - `@我 <問題>`、私訊或 `!ask <問題>`：查詢團隊今天的工作（唯讀，不提供投資意見）
-- 直接附上 **DataPack JSON**：驗證並存檔
+- 直接附上 **DataPack JSON**（也可搭配 `!provide` / `!upload`）：驗證並存檔
 - `!provide <編號> [public]` + 附檔或文字：回覆 Agent 的補充資料請求
 - `!upload [public] [代號...] [備註]` + 附檔：主動提供券商報告、逐字稿、預估 Excel（私訊或 @我 附檔也可以）
   自動判斷類型、券商、日期、標的、評等、目標價、預估數字並歸檔
@@ -330,6 +330,9 @@ class ConciergeBot(discord.Client):
             dest.mkdir(parents=True, exist_ok=True)
             p = dest / Path(a.filename).name
             await a.save(p)
+            if folder is None and await asyncio.to_thread(cmoney_export, p):
+                out.append(await self.import_cmoney_path(p))
+                continue
             kind = "auto" if folder is None else "report" if p.suffix.lower() in REPORT_SUFFIXES else "data"
             try:
                 doc_id, n, meta = await asyncio.to_thread(
@@ -342,6 +345,8 @@ class ConciergeBot(discord.Client):
                 final = UPLOAD_DIR / meta["doc_type"] / (meta.get("published") or message.created_at.date().isoformat())[:7]
                 final.mkdir(parents=True, exist_ok=True)
                 p.replace(final / p.name)
+                if p.with_suffix(".md").exists():
+                    p.with_suffix(".md").replace(final / p.with_suffix(".md").name)
             if not doc_id:
                 out.append(f"↩️ {p.name}：內容已存在，略過")
             elif meta:
@@ -350,9 +355,27 @@ class ConciergeBot(discord.Client):
                 out.append(f"✅ {p.name} → doc #{doc_id}（{n:,} 字）")
         return out
 
+    async def take_datapacks(self, message: discord.Message) -> int:
+        """DataPack JSON attached to !provide / !upload: handled as a DataPack, not stored as a document."""
+        n, keep = 0, []
+        for a in message.attachments:
+            if a.filename.lower().endswith(".json"):
+                try:
+                    is_dp = json.loads(await a.read()).get("doc_type") == "DataPack"
+                except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+                    is_dp = False
+                if is_dp:
+                    await self.handle_datapack(message, a)
+                    n += 1
+                    continue
+            keep.append(a)
+        message.attachments = keep
+        return n
+
     async def handle_provide(self, message: discord.Message, rest: str):
         if not await self.check_uploader(message):
             return
+        n_dp = await self.take_datapacks(message)
         m = re.match(r"#?(\d+)\s*(public)?\s*(.*)", rest.strip(), re.S)
         if not m:
             await message.reply("用法：`!provide <編號> [public]`，再附上檔案或在後面貼上文字。")
@@ -363,7 +386,11 @@ class ConciergeBot(discord.Client):
             await message.reply(f"找不到請求 #{req_id}。")
             return
         if not message.attachments and not text:
-            await message.reply("請附上檔案，或在指令後面貼上資料內容。")
+            if n_dp:
+                self.h.bb.fulfil_human_request(req_id, "使用者已上傳 DataPack（帳戶與持股已更新，用 latest DataPack 讀取）。")
+                await message.reply(f"已通知 {req['agent']}，請求 #{req_id} 標記為完成。")
+            else:
+                await message.reply("請附上檔案，或在指令後面貼上資料內容。")
             return
         tickers = json.loads(req["tickers"] or "[]")
         fields = {"request_id": req_id}
@@ -383,6 +410,8 @@ class ConciergeBot(discord.Client):
 
     async def handle_upload(self, message: discord.Message, rest: str):
         if not await self.check_uploader(message):
+            return
+        if await self.take_datapacks(message) and not message.attachments:
             return
         if not message.attachments:
             await message.reply("用法：`!upload [public] [代號...]` 並附上檔案。")
@@ -431,11 +460,27 @@ class ConciergeBot(discord.Client):
         f = json.loads(docs.read(doc_id)["fields"])
         await message.reply(f"已更新 doc #{doc_id}：" + meta_text(f, f.get("restricted", True)))
 
+    async def import_cmoney_path(self, src: Path) -> str:
+        """A raw CMoney add-in export (月機構預估盈餘與EPS), recognised by its content whatever its name."""
+        from harness import cmoney
+        dest = UPLOAD_DIR / "cmoney" / src.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        src.replace(dest)
+        try:
+            rep = await asyncio.to_thread(cmoney.import_addin_export, dest)
+        except Exception as e:
+            return f"❌ {src.name}（CMoney 增益集匯出）匯入失敗：{type(e).__name__}: {str(e)[:200]}"
+        out = (f"✅ {src.name}：CMoney 月機構預估 {rep['month']}，寫入 {rep['rows_written']} 筆，{rep['stocks']} 檔"
+               + (f"\n⚠️ {rep['n_problems']} 列略過：" + "；".join(rep["problems"][:3]) if rep["n_problems"] else ""))
+        return out + "\n（授權確認前，這些數字只存不給 Agent 使用；每個月各傳一份，就能追蹤上修/下修）"
+
     async def handle_cmoney(self, att: discord.Attachment) -> str:
         from harness import cmoney
         dest = UPLOAD_DIR / "cmoney" / Path(att.filename).name
         dest.parent.mkdir(parents=True, exist_ok=True)
         await att.save(dest)
+        if await asyncio.to_thread(cmoney.is_addin_export, dest):
+            return await self.import_cmoney_path(dest)
         if att.filename.lower().startswith("cmoney_raw_"):
             return (f"📦 {att.filename} 已存檔（原始匯出，尚未匯入）。我需要依它的格式寫轉換程式，"
                     f"請告訴開發者檔案已上傳：{dest.relative_to(ROOT)}")
@@ -462,6 +507,14 @@ class ConciergeBot(discord.Client):
                f"{rep['sheets'].get('US', 0)}）；供應鏈工作表 {sum(1 for v in rep['splc_cells'].values() if v > 1)} 張有資料")
         out += "".join(f"\n⚠️ {p}" for p in rep["problems"])
         return out + "\n（授權確認前，這些數字只存不給 Agent 使用）"
+
+
+def cmoney_export(p: Path) -> bool:
+    from harness import cmoney
+    try:
+        return cmoney.is_addin_export(p)
+    except Exception:   # not a readable workbook: let the normal path report it
+        return False
 
 
 def meta_text(m: dict, restricted: bool) -> str:

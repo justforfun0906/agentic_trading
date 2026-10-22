@@ -105,6 +105,18 @@ def read(doc_id: int) -> dict | None:
     return dict(r) if r else None
 
 
+def delete(doc_id: int) -> bool:
+    con = connect()
+    r = con.execute("SELECT title, content FROM docs WHERE id=?", (doc_id,)).fetchone()
+    if r:
+        con.execute("INSERT INTO docs_fts(docs_fts, rowid, title, content) VALUES ('delete', ?, ?, ?)",
+                    (doc_id, r["title"], r["content"]))
+        con.execute("DELETE FROM docs WHERE id=?", (doc_id,))
+        con.commit()
+    con.close()
+    return r is not None
+
+
 def update(doc_id: int, *, kind: str | None = None, tickers: list[str] | None = None,
            fields: dict | None = None) -> bool:
     """Correct an upload's classification (type, tickers, restricted flag, ...). Content stays as is."""

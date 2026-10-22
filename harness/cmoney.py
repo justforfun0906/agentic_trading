@@ -13,6 +13,7 @@ and monthly-revenue surprises (actual MOPS revenue vs the last estimate before i
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -240,3 +241,88 @@ def revisions(sdk, codes: list[str]) -> pd.DataFrame:
         row["est_last_date"] = str(pd.to_datetime(g.date).max().date())
         out.append(row)
     return pd.DataFrame(out)
+
+
+# --- raw add-in export (「月機構預估盈餘與EPS」, one month per file) -------------------------------------------
+# Header cells look like '202610機構估稅後EPS(元)'. The 年 estimates are for the calendar year of that month, 明年 for
+# the next one. Each becomes a consensus row in the same long format import_file writes.
+ADDIN_FIELDS = {  # column name without the YYYYMM prefix → (metric, year offset, unit)
+    "機構估稅後EPS(元)": ("eps", 0, 1), "明年機構估稅後EPS": ("eps", 1, 1),
+    "機構估年合併營收(百萬)": ("rev_y", 0, 1e6), "明年度預估合併營收(百萬)": ("rev_y", 1, 1e6),
+    "機構估年營收(百萬)": ("rev_y_parent", 0, 1e6), "明年機構估營收(百萬)": ("rev_y_parent", 1, 1e6),
+    "機構估年稅後純益(百萬)": ("ni_y", 0, 1e6), "明年機構估稅後純益(百萬)": ("ni_y", 1, 1e6),
+    "最樂觀估稅後EPS(元)": ("eps_high", 0, 1), "最悲觀估稅後EPS(元)": ("eps_low", 0, 1),
+    "稅後純益預估比上月調升降(%)": ("ni_chg_1m_pct", 0, 1),
+    "公司估稅後EPS(元)": ("eps_company", 0, 1),
+}
+BROKER_COUNTS = {"預測機構數": 0, "明年預測機構數": 1}
+
+
+def is_addin_export(path: Path) -> bool:
+    """A raw add-in export: its first cell says 格式：… and a header row starts with 股票代號."""
+    path = Path(path)
+    if path.suffix.lower() not in (".xlsx", ".xlsm"):
+        return False
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    rows = [list(r) for _, r in zip(range(12), wb.worksheets[0].iter_rows(values_only=True))]
+    return any(r and r[0] == "股票代號" for r in rows) and any("月機構預估" in str(c) for r in rows for c in r)
+
+
+def import_addin_export(path: Path, uploaded_at: datetime | None = None) -> dict:
+    import openpyxl
+    from .marketdb import MarketDB, _naive_tpe
+    now = pd.Timestamp(_naive_tpe(uploaded_at))
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    rows = [list(r) for r in wb.worksheets[0].iter_rows(values_only=True)]
+    h = next(i for i, r in enumerate(rows) if r and r[0] == "股票代號")
+    header = [str(c or "") for c in rows[h]]
+    months = {m.group(1) for c in header if (m := re.match(r"^(\d{6})", c))}
+    if len(months) != 1:
+        raise ValueError(f"expected one month in the headers, found {sorted(months)}")
+    ym = months.pop()
+    year = int(ym[:4])
+    month_end = pd.Timestamp(f"{ym[:4]}-{ym[4:]}-01") + pd.offsets.MonthEnd(0)
+    cols = {i: c[6:] for i, c in enumerate(header) if c[:6] == ym}
+    upd = next((i for i, c in cols.items() if c == "更新日"), None)
+    codes = {u["code"] for u in universe()}
+    out, problems, unknown = [], [], sorted(set(cols.values()) - set(ADDIN_FIELDS) - set(BROKER_COUNTS) - {"更新日"})
+    for r in rows[h + 1:]:
+        code = str(r[0] or "").strip()[:4]
+        if not code:
+            continue
+        if code not in codes:
+            problems.append(f"{code}: not in the 150-stock list")
+            continue
+        day = month_end
+        if upd is not None and r[upd]:
+            try:
+                day = pd.Timestamp(str(r[upd])[:10].replace("/", "-")) if not isinstance(r[upd], datetime) \
+                    else pd.Timestamp(r[upd])
+            except ValueError:
+                pass
+        day = min(day, now).normalize()
+        avail = min(day + pd.Timedelta(hours=23, minutes=59), now)
+        for i, name in cols.items():
+            v = r[i] if i < len(r) else None
+            if v is None or not isinstance(v, (int, float)):
+                continue
+            if name in ADDIN_FIELDS:
+                metric, off, unit = ADDIN_FIELDS[name]
+                out.append({"dataset": "estimates", "symbol": code, "date": day.date(),
+                            "field": f"{metric}:{year + off}:consensus", "value": float(v) * unit,
+                            "avail_at": avail, "source": "cmoney"})
+            elif name in BROKER_COUNTS:
+                out.append({"dataset": "estimates", "symbol": code, "date": day.date(),
+                            "field": f"eps:{year + BROKER_COUNTS[name]}:n_brokers", "value": float(v),
+                            "avail_at": avail, "source": "cmoney"})
+    mdb = MarketDB()
+    try:
+        n = mdb.upsert_series(pd.DataFrame(out))
+        mdb.log_fetch("cmoney", f"upload:{Path(path).name}", n, f"add-in export {ym}")
+    finally:
+        mdb.conn.close()
+    dates = sorted({r["date"] for r in out})
+    return {"rows_written": n, "stocks": len({r["symbol"] for r in out}), "month": ym,
+            "first": str(dates[0]) if dates else None, "last": str(dates[-1]) if dates else None,
+            "problems": problems[:20], "n_problems": len(problems), "unmapped_columns": unknown}

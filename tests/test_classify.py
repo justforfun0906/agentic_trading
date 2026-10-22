@@ -45,3 +45,15 @@ def test_transcript_hint(tmp_path):
     p = tmp_path / "x.txt"
     m = classify(p, "聯發科 說明", note="法說逐字稿")
     assert m["doc_type"] == "transcript" and m["tickers"] == ["2454"]
+
+
+def test_clean_markdown_drops_boilerplate_keeps_tables():
+    from harness.data.ingest import clean_markdown
+    page = "永豐投顧 研究報告\n\n**==> picture [10 x 10] intentionally omitted <==**\n\n內文<br>第二行\n\n\n\n| 項目 | 2026F |\n|---|---|\n| EPS | 82.5 |\n3\n"
+    body = page * 3 + "x" * 2000 + "\n###### **Global Disclaimer:**\n" + "legal " * 300
+    out = clean_markdown(body)
+    assert "永豐投顧 研究報告" not in out and "picture" not in out and "<br>" not in out
+    assert out.count("| EPS | 82.5 |") == 3 and "legal" not in out and "已省略" in out
+    assert "\n\n\n" not in out
+    kept = clean_markdown("y" * 2000 + "\nDisclaimer\n| 項目 | 2026F | 2027F |\n| EPS | 1 | 2 |")
+    assert "Disclaimer" in kept   # numbers after the heading: nothing is cut
