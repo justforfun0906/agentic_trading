@@ -402,7 +402,8 @@ async def sql_query(ctx: ToolContext, a: SqlArgs):
 class SearchDocsArgs(BaseModel):
     query: str | None = Field(None, description="Keywords (Chinese or English), space separated = OR")
     ticker: str | None = None
-    kind: Literal["report", "news", "data"] | None = None
+    kind: Literal["report", "transcript", "estimates", "news", "data", "filing"] | None = Field(
+        None, description="report = broker report, transcript = earnings-call transcript, estimates = estimate sheet")
     since: str | None = Field(None, description="ISO date, e.g. 2026-10-01")
     limit: int = Field(20, le=100)
 
@@ -414,7 +415,26 @@ async def search_docs(ctx: ToolContext, a: SearchDocsArgs):
     if not hits and docs.count() == 0:
         return {"hits": [], "note": "The document store is empty: no reports or news have been ingested yet. "
                                     "Do not search again in this run; rely on market data."}
-    return {"hits": hits}
+    for h in hits:   # estimate tables can be long: keep the searched stock's rows, count the rest
+        f = json.loads(h["fields"] or "{}")
+        est = f.pop("estimates", None)
+        if est:
+            f["n_estimates"] = len(est)
+            if a.ticker:
+                f["estimates"] = [e for e in est if e["ticker"] == a.ticker][:60]
+        h["fields"] = f
+    return {"hits": hits, "tip": "Uploaded estimates by broker and date: ticker_docs(code)."}
+
+
+class TickerDocsArgs(BaseModel):
+    code: str
+    since: str | None = Field(None, description="ISO date")
+
+
+@core_tool("ticker_docs", "Uploaded broker reports, transcripts and estimate sheets on one stock: metadata, rating, "
+           "target price, and each broker's EPS/revenue estimate history (revisions over time).", TickerDocsArgs)
+async def ticker_docs(ctx: ToolContext, a: TickerDocsArgs):
+    return docs.for_ticker(a.code, a.since)
 
 
 class ReadDocArgs(BaseModel):

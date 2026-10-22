@@ -103,3 +103,46 @@ def read(doc_id: int) -> dict | None:
     r = con.execute("SELECT * FROM docs WHERE id=?", (doc_id,)).fetchone()
     con.close()
     return dict(r) if r else None
+
+
+def update(doc_id: int, *, kind: str | None = None, tickers: list[str] | None = None,
+           fields: dict | None = None) -> bool:
+    """Correct an upload's classification (type, tickers, restricted flag, ...). Content stays as is."""
+    d = read(doc_id)
+    if d is None:
+        return False
+    f = {**json.loads(d["fields"] or "{}"), **(fields or {})}
+    con = connect()
+    con.execute("UPDATE docs SET kind=?, tickers=?, fields=? WHERE id=?",
+                (kind or d["kind"], json.dumps(tickers) if tickers is not None else d["tickers"],
+                 json.dumps(f, ensure_ascii=False), doc_id))
+    con.commit()
+    con.close()
+    return True
+
+
+def for_ticker(code: str, since: str | None = None, limit: int = 8) -> dict:
+    """Uploaded material on one stock for the Bull/Bear brief: recent docs (metadata and extracted fields only)
+    and each broker's estimate history, so upward or downward revisions are visible at a glance."""
+    hits = [h for h in search(None, code, None, since, 200) if h["authority"] == "human_upload"]
+    recent, hist = [], {}
+    for h in hits:
+        f = json.loads(h["fields"] or "{}")
+        est = [e for e in f.get("estimates", []) if e["ticker"] == code]
+        if len(recent) < limit:
+            recent.append({"doc_id": h["id"], "type": h["kind"], "title": h["title"], "broker": f.get("broker"),
+                           "published": (h["published_at"] or "")[:10], "rating": f.get("rating"),
+                           "target_price": f.get("target_price"), "n_estimates": len(est),
+                           "restricted": bool(f.get("restricted"))})
+        for e in est:
+            key = f"{f.get('broker') or '?'}|{e['item']}|{e['period']}"
+            hist.setdefault(key, []).append({"date": (h["published_at"] or "")[:10], "value": e["value"],
+                                             "doc_id": h["id"]})
+    revisions = {}
+    for key, vals in hist.items():
+        vals.sort(key=lambda v: v["date"])
+        if len(vals) >= 2:
+            revisions[key] = {"values": vals, "change_pct": (vals[-1]["value"] / vals[0]["value"] - 1) * 100
+                              if vals[0]["value"] else None}
+    latest = {k: v[-1] for k, v in hist.items() if k.split("|")[1] in ("eps", "revenue")}
+    return {"docs": recent, "estimate_revisions": revisions, "latest_estimates": dict(list(latest.items())[:20])}

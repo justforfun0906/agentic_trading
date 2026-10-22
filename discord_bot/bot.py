@@ -5,7 +5,9 @@ Run from the repo root with the harness venv:  .venv-linux/bin/python discord_bo
 - `@bot <question>`, a DM or `!ask <question>`: the Concierge answers from the blackboard (read-only).
 - Attach a DataPack JSON (any message): validated, saved to data/datapacks/, summarised.
 - `!provide <id> [public]` + files or text: answers an agent's data request (stored as data in the doc store).
-- `!upload [public] [tickers...]` + files: adds research reports / data to the doc store.
+- `!upload [public] [tickers...] [note]` + files (or files in a DM / with @bot): broker reports, transcripts,
+  estimate sheets. Classified locally (type, broker, date, tickers, rating, target price, estimates) and filed.
+- `!docs [code|type]`, `!retag <doc_id> ...`: browse the archive and correct a classification.
 - `!status`, `!summary [run_id]`, `!requests`, `!dplan [date]`, `!strategy`, `!datapack`, `!here`, `!reset`, `!help`.
 - Background: posts new data requests, finished day0/daily summaries and new D-Plan files to the `!here` channel.
 
@@ -30,6 +32,8 @@ sys.path.insert(0, str(ROOT))
 from harness import concierge, datapack  # noqa: E402  (loads .env and discord_bot/.env)
 from harness.agent import Harness  # noqa: E402
 from harness.data import docs  # noqa: E402
+from harness.config import universe  # noqa: E402
+from harness.data.classify import TYPES  # noqa: E402
 from harness.data.ingest import ingest_file  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -44,13 +48,17 @@ ALLOWED_USERS = {int(x) for x in re.findall(r"\d+", os.environ.get("ALLOWED_USER
 STATE_FILE = ROOT / "data" / "discord_state.json"
 UPLOAD_DIR = ROOT / "data" / "uploads"
 REPORT_SUFFIXES = {".pdf", ".docx", ".pptx", ".html", ".htm"}
+DOC_SUFFIXES = REPORT_SUFFIXES | {".xlsx", ".xlsm", ".csv", ".txt", ".md"}
+RATING_ZH = {"buy": "買進", "outperform": "優於大盤", "neutral": "中立", "underperform": "劣於大盤", "sell": "賣出"}
 
 HELP = """**Agent 基金經理人 · 管家**
 - `@我 <問題>`、私訊或 `!ask <問題>`：查詢團隊今天的工作（唯讀，不提供投資意見）
 - 直接附上 **DataPack JSON**：驗證並存檔
 - `!provide <編號> [public]` + 附檔或文字：回覆 Agent 的補充資料請求
-- `!upload [public] [代號...]` + 附檔：新增研究報告或資料
-  （預設 restricted：全文不送進 LLM，只用標題等資訊；確認授權後才加 `public`）
+- `!upload [public] [代號...] [備註]` + 附檔：主動提供券商報告、逐字稿、預估 Excel（私訊或 @我 附檔也可以）
+  自動判斷類型、券商、日期、標的、評等、目標價、預估數字並歸檔
+  （預設 restricted：全文不送進 LLM，Agent 只看到上述欄位；確認授權後才加 `public`）
+- `!docs [代號|report|transcript|estimates]` 查看已歸檔資料　`!retag <doc編號> [類型] [代號...] [public|restricted]` 修正分類
 - `!status` 系統狀態　`!summary [run]` 流程摘要　`!requests` 待補資料
 - `!dplan [日期]` 取得 D-Plan　`!strategy` 策略說明文件 PDF　`!datapack` 最新 DataPack　`!bloomberg` / `!cmoney` 資料範本　`!here` 設為通知頻道　`!reset` 清除對話"""
 
@@ -188,6 +196,8 @@ class ConciergeBot(discord.Client):
 
         json_atts = [a for a in message.attachments if a.filename.lower().endswith(".json")]
         is_datapack = bool(json_atts) and cmd not in ("!provide", "!upload")
+        doc_atts = [a for a in message.attachments if Path(a.filename).suffix.lower() in DOC_SUFFIXES]
+        bare_upload = bool(doc_atts) and not is_datapack and not cmd.startswith("!") and (is_dm or mentioned)
         if not is_datapack and not cmd.startswith("!") and not (is_dm or mentioned):
             return
         if ALLOWED_USERS and message.author.id not in ALLOWED_USERS:
@@ -199,6 +209,8 @@ class ConciergeBot(discord.Client):
                 if await self.check_uploader(message):
                     for a in json_atts:
                         await self.handle_datapack(message, a)
+            elif bare_upload:
+                await self.handle_upload(message, re.sub(rf"<@!?{self.user.id}>", "", content))
             elif cmd == "!help":
                 await send(message.channel, HELP, message)
             elif cmd == "!reset":
@@ -237,6 +249,10 @@ class ConciergeBot(discord.Client):
                 dp = datapack.latest()
                 await send(message.channel, concierge.datapack_text(dp, *datapack.validate(dp), "saved") if dp
                            else "尚未上傳 DataPack。", message)
+            elif cmd == "!docs":
+                await send(message.channel, docs_text(rest.strip()), message)
+            elif cmd == "!retag":
+                await self.handle_retag(message, rest)
             elif cmd == "!provide":
                 await self.handle_provide(message, rest)
             elif cmd == "!upload":
@@ -305,23 +321,33 @@ class ConciergeBot(discord.Client):
             saved = p.name
         await send(message.channel, concierge.datapack_text(dp, errors, warnings, saved), message)
 
-    async def _store_files(self, message: discord.Message, folder: str, *, title: str, tickers: list[str],
-                           restricted: bool, fields: dict) -> list[str]:
+    async def _store_files(self, message: discord.Message, folder: str | None, *, title: str, tickers: list[str],
+                           restricted: bool, fields: dict, note: str = "") -> list[str]:
+        """folder=None: classify each file and file it under uploads/<type>/<YYYY-MM>/."""
         out = []
-        dest = UPLOAD_DIR / folder
-        dest.mkdir(parents=True, exist_ok=True)
         for a in message.attachments:
+            dest = UPLOAD_DIR / (folder or "inbox")
+            dest.mkdir(parents=True, exist_ok=True)
             p = dest / Path(a.filename).name
             await a.save(p)
-            kind = "report" if p.suffix.lower() in REPORT_SUFFIXES else "data"
+            kind = "auto" if folder is None else "report" if p.suffix.lower() in REPORT_SUFFIXES else "data"
             try:
-                doc_id, n = await asyncio.to_thread(
+                doc_id, n, meta = await asyncio.to_thread(
                     ingest_file, p, kind=kind, title=f"{title} · {p.name}", publisher="operator upload",
-                    tickers=tickers, restricted=restricted, fields=fields)
+                    tickers=tickers, restricted=restricted, fields=fields, note=note)
             except Exception as e:
                 out.append(f"❌ {p.name}：{e}")
                 continue
-            out.append(f"✅ {p.name} → doc #{doc_id}（{n:,} 字）" if doc_id else f"↩️ {p.name}：內容已存在，略過")
+            if folder is None:
+                final = UPLOAD_DIR / meta["doc_type"] / (meta.get("published") or message.created_at.date().isoformat())[:7]
+                final.mkdir(parents=True, exist_ok=True)
+                p.replace(final / p.name)
+            if not doc_id:
+                out.append(f"↩️ {p.name}：內容已存在，略過")
+            elif meta:
+                out.append(f"✅ {p.name} → doc #{doc_id}（{n:,} 字）\n　" + meta_text(meta, restricted))
+            else:
+                out.append(f"✅ {p.name} → doc #{doc_id}（{n:,} 字）")
         return out
 
     async def handle_provide(self, message: discord.Message, rest: str):
@@ -364,6 +390,7 @@ class ConciergeBot(discord.Client):
         words = rest.split()
         public = "public" in words
         tickers = [w for w in words if re.fullmatch(r"\d{4}", w)]
+        note = " ".join(w for w in words if w != "public" and w not in tickers)
         low = lambda a: a.filename.lower()
         bbg = [a for a in message.attachments if low(a).startswith("bloomberg_") and low(a).endswith(".xlsx")]
         cm = [a for a in message.attachments if low(a).startswith("cmoney_") and low(a).endswith((".xlsx", ".csv"))]
@@ -374,9 +401,35 @@ class ConciergeBot(discord.Client):
             lines.append(await self.handle_cmoney(a))
         message.attachments = [a for a in message.attachments if a not in bbg and a not in cm]
         if message.attachments:
-            lines += await self._store_files(message, "general", title="使用者上傳", tickers=tickers,
-                                             restricted=not public, fields={})
+            lines += await self._store_files(message, None, title="使用者上傳", tickers=tickers,
+                                             restricted=not public, fields={}, note=note)
+            lines.append("分類有誤可用 `!retag <doc編號> [report|transcript|estimates|data] [代號...]` 修正。")
         await send(message.channel, "\n".join(lines), message)
+
+    async def handle_retag(self, message: discord.Message, rest: str):
+        if not await self.check_uploader(message):
+            return
+        words = rest.split()
+        if not words or not words[0].lstrip("#").isdigit():
+            await message.reply("用法：`!retag <doc編號> [report|transcript|estimates|data] [代號...] [public|restricted]`")
+            return
+        doc_id = int(words[0].lstrip("#"))
+        d = docs.read(doc_id)
+        if d is None or d["authority"] != "human_upload":
+            await message.reply(f"找不到上傳的文件 #{doc_id}。")
+            return
+        kind = next((w for w in words[1:] if w in TYPES), None)
+        codes = [w for w in words[1:] if re.fullmatch(r"\d{4}", w)]
+        fields = {}
+        if kind:
+            fields |= {"doc_type": kind, "type_label": TYPES[kind]}
+        if codes:
+            fields["tickers"] = codes
+        if "public" in words or "restricted" in words:
+            fields["restricted"] = "public" not in words
+        docs.update(doc_id, kind=kind, tickers=codes or None, fields=fields)
+        f = json.loads(docs.read(doc_id)["fields"])
+        await message.reply(f"已更新 doc #{doc_id}：" + meta_text(f, f.get("restricted", True)))
 
     async def handle_cmoney(self, att: discord.Attachment) -> str:
         from harness import cmoney
@@ -409,6 +462,38 @@ class ConciergeBot(discord.Client):
                f"{rep['sheets'].get('US', 0)}）；供應鏈工作表 {sum(1 for v in rep['splc_cells'].values() if v > 1)} 張有資料")
         out += "".join(f"\n⚠️ {p}" for p in rep["problems"])
         return out + "\n（授權確認前，這些數字只存不給 Agent 使用）"
+
+
+def meta_text(m: dict, restricted: bool) -> str:
+    names = {u["code"]: u["name"] for u in universe()}
+    parts = [m.get("type_label") or TYPES.get(m.get("doc_type"), "?"), m.get("broker") or "券商未知",
+             m.get("published") or "日期未知"]
+    tks = m.get("tickers") or []
+    parts.append("、".join(f"{c} {names.get(c, '')}".strip() for c in tks[:6]) + (f" 等 {len(tks)} 檔" if len(tks) > 6 else "")
+                 if tks else "未偵測到標的")
+    if m.get("rating"):
+        parts.append(f"評等 {RATING_ZH.get(m['rating'], m['rating'])}")
+    if m.get("target_price"):
+        parts.append(f"目標價 {m['target_price']:,g}")
+    est = m.get("estimates") or []
+    if est:
+        items = sorted({e["item"] for e in est})
+        parts.append(f"預估 {len(est)} 筆（{'/'.join(items)}）")
+    parts.append("restricted" if restricted else "public")
+    return " · ".join(parts)
+
+
+def docs_text(arg: str) -> str:
+    code = arg if re.fullmatch(r"\d{4}", arg) else None
+    kind = arg if arg in TYPES else None
+    hits = [h for h in docs.search(None, code, kind, None, 100) if h["authority"] == "human_upload"][:15]
+    if not hits:
+        return "還沒有歸檔的上傳資料。" if not arg else f"沒有符合「{arg}」的上傳資料。"
+    lines = []
+    for h in hits:
+        f = json.loads(h["fields"] or "{}")
+        lines.append(f"`#{h['id']}` {h['title'][:40]}\n　" + meta_text(f, f.get("restricted", True)))
+    return "\n".join(lines)
 
 
 def main():

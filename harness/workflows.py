@@ -4,11 +4,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import timedelta
 
 from .agent import AgentResult, Harness
 import yaml
 
-from .config import ROOT, code_version, iso, path, settings
+from .config import ROOT, code_version, iso, now_tpe, path, settings
 
 log = logging.getLogger(__name__)
 
@@ -275,10 +276,13 @@ def stock_brief(h: Harness, rows: list[dict], call_id: int, r: dict, signals: di
     return {
         "note": (f"以下快照與同業統計來自 [call #{call_id}]（程式計算的多頭篩選），引用時 evidence 填 {call_id}，"
                  "不必重算。只在需要額外資料時才呼叫工具。"
-                 + ("" if docs.count() else "研究報告/新聞庫目前是空的，不必 search_docs。")),
+                 + ("" if docs.count() else "研究報告/新聞庫目前是空的，不必 search_docs。")
+                 + "uploaded_research 是團隊上傳資料的索引（評等、目標價、預估上修/下修）；要引用其中的數字，"
+                   "先呼叫 ticker_docs 取得 call 編號。"),
         "stock": r,
         "chips_valuation_revenue": signals,
         "supply_chain": supply_digest(h, r["code"]),
+        "uploaded_research": docs.for_ticker(r["code"], since=(now_tpe() - timedelta(days=120)).date().isoformat()),
         "segment_peers": {"n": len(peers), "median_r20": median(x["r20"] for x in peers) if peers else None,
                           "median_r60": median(x["r60"] for x in peers if x.get("r60") is not None) if peers else None,
                           "share_uptrend": sum(x["uptrend"] for x in peers) / len(peers) if peers else None,
