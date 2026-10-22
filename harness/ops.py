@@ -1,0 +1,474 @@
+"""Scheduled operations: data fetches, Run A, Run B, the weekly Director, reminders and the bot keepalive.
+
+    python -m harness.ops fetch                  after-close data (cron, Sun–Fri 17:30 and Sun–Thu 19:10)
+    python -m harness.ops run-a [--force]        Run A for the next trade date: the bot starts it when a DataPack
+                                                 arrives; cron 21:15 / 23:30 runs it anyway (estimated book)
+    python -m harness.ops run-b                  Run B, Mon–Fri 05:45: US close + TX night session, Sentinel re-check
+    python -m harness.ops director               weekly direction refresh (Sun 18:30)
+    python -m harness.ops remind                 Sun–Thu 20:45: nudge when the DataPack has not arrived
+    python -m harness.ops keepalive              every 10 min: restart the Discord bot if it is not running
+    python -m harness.ops status | install-cron | rehearse --as-of 2026-10-22T20:00:00+08:00
+
+The submission window for trade date T opens at 19:30 on the calendar day before T (so Monday's opens Sunday) and
+closes at T 08:55. Every job takes one file lock, so at most one agent run is in flight. Each trade date's outcome
+is the blackboard artifact `ops/<trade date>`; messages for people are `notice` artifacts that the bot posts
+(mention=True tags the uploaders).
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import yaml
+
+from .config import ROOT, TPE, iso, now_tpe, settings
+
+log = logging.getLogger("ops")
+PY = ROOT / ".venv-linux" / "bin" / "python"
+LOG_DIR = ROOT / "data" / "logs"
+CRON_MARK = "# >>> agentic_trading ops >>>"
+CRON_END = "# <<< agentic_trading ops <<<"
+CRON = """\
+30 17 * * 0-5  {run} fetch
+10 19 * * 0-4  {run} fetch
+30 18 * * 0    {run} director
+35 19 * * 0-4  {run} run-a --fallback --need-datapack
+45 20 * * 0-4  {run} remind
+15 21 * * 0-4  {run} run-a --fallback
+30 23 * * 0-4  {run} run-a --fallback
+45 5 * * 1-5   {run} run-b
+*/10 * * * *   {run} keepalive
+"""
+
+
+def prelim_start() -> str:
+    return str(settings().get("ops", {}).get("prelim_start", "2026-10-26"))
+
+
+def rehearsal() -> bool:
+    return bool(settings().get("ops", {}).get("rehearsal"))
+
+
+# --- plumbing ----------------------------------------------------------------------------------------------
+@contextmanager
+def lock(wait_s: float = 3600):
+    """One agent job at a time. Waits for a running job (e.g. the bot's Run A while cron fires the fallback)."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    name = "ops-rehearsal.lock" if rehearsal() else "ops.lock"
+    f = open(ROOT / "data" / name, "w")
+    t0 = time.time()
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.time() - t0 > wait_s:
+                f.close()
+                raise TimeoutError("another ops job still holds the lock")
+            time.sleep(10)
+    try:
+        f.write(f"{os.getpid()} {iso()}\n")
+        f.flush()
+        yield
+    finally:
+        fcntl.flock(f, fcntl.LOCK_UN)
+        f.close()
+
+
+def _bb():
+    from .blackboard import Blackboard
+    return Blackboard()
+
+
+def notice(text: str, mention: bool = False):
+    if rehearsal():
+        text = "［演練］" + text
+    _bb().put_artifact(None, "ops", "notice", iso(), {"text": text, "mention": mention})
+    log.info("notice: %s", text.replace("\n", " | "))
+
+
+def record(trade_date: str, phase: str, data: dict) -> dict:
+    bb = _bb()
+    cur = (bb.get_artifact("ops", trade_date) or {}).get("content") or {}
+    cur[phase] = {**data, "at": iso()}
+    bb.put_artifact(None, "ops", "ops", trade_date, cur)
+    return cur
+
+
+def ops_record(trade_date: str) -> dict:
+    return (_bb().get_artifact("ops", trade_date) or {}).get("content") or {}
+
+
+def trade_date_for(now: datetime) -> str:
+    from .dplan_build import next_trade_date
+    return next_trade_date(iso(now))
+
+
+def window(trade_date: str) -> tuple[datetime, datetime]:
+    d = datetime.fromisoformat(trade_date).replace(tzinfo=TPE)
+    return d - timedelta(days=1) + timedelta(hours=19, minutes=30), d + timedelta(hours=8, minutes=55)
+
+
+def in_window(now: datetime, trade_date: str) -> bool:
+    a, b = window(trade_date)
+    return a <= now < b
+
+
+def datapack_sha(trade_date: str) -> str | None:
+    from . import datapack
+    p = datapack.DIR / f"DataPack_{settings()['team_id']}_{trade_date}.json"
+    return hashlib.sha256(p.read_bytes()).hexdigest()[:12] if p.exists() else None
+
+
+def latest_bar_date() -> str | None:
+    import duckdb
+    from . import marketdb
+    q = "SELECT max(ts) FROM bars WHERE symbol='2330' AND tf='1d'"
+    if marketdb._db is not None:       # this process already writes the DB (after a fetch): reuse that connection
+        r = marketdb._db._cur().execute(q).fetchone()[0]
+    else:
+        con = duckdb.connect(str(ROOT / settings()["paths"]["market_db"]), read_only=True)
+        try:
+            r = con.execute(q).fetchone()[0]
+        finally:
+            con.close()
+    return str(r)[:10] if r else None
+
+
+def prev_weekday(trade_date: str) -> str:
+    d = datetime.fromisoformat(trade_date).date() - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.isoformat()
+
+
+def dplan_path(trade_date: str) -> Path:
+    from .dplan import filename
+    return ROOT / settings()["paths"]["dplan_dir"] / filename(settings()["team_id"], trade_date)
+
+
+def first_day(trade_date: str, dp: dict | None) -> bool:
+    """day0 (build the book) when the account holds nothing yet; otherwise daily maintenance."""
+    if dp and dp.get("account") is not None:
+        return not any(h.get("shares") for h in dp.get("holdings") or [])
+    plans = [p for p in dplan_path(trade_date).parent.glob(f"D-Plan_{settings()['team_id']}_*.json")
+             if prelim_start() <= p.stem.rsplit("_", 1)[1] < trade_date]
+    return not plans
+
+
+def _brief(summary: dict) -> str:
+    d = summary.get("dplan") or {}
+    if summary.get("decision") == "keep_run_a":
+        return "沒有重大變化，維持 Run A 版本"
+    parts = []
+    if summary.get("major"):
+        parts.append("重大變化：" + "；".join(f"{a}（{b[:40]}）" for a, b in summary["major"][:5]))
+    if d:
+        posture = d.get('posture')
+        posture = posture.get('net_exposure_intent') if isinstance(posture, dict) else posture
+        parts.append(f"{'不交易' if d.get('no_trade') else '調整持股'}，{d.get('n_orders', 0)} 筆委託，posture {posture}")
+        if d.get("failure") and d.get("no_trade"):
+            parts.append(f"原因：{d['failure']}")
+    if summary.get("error"):
+        parts.append(f"錯誤：{summary['error'][:200]}")
+    return "\n".join(parts) or "（無摘要）"
+
+
+# --- jobs --------------------------------------------------------------------------------------------------
+def job_fetch(locked: bool = False):
+    """Cron's fetch waits for a running job (it writes the DB the agents read); inside a job it runs directly."""
+    if not locked:
+        with lock(wait_s=1800):
+            return job_fetch(locked=True)
+    from . import fetch
+    try:
+        fetch.daily()
+    except Exception as e:
+        log.exception("fetch failed")
+        notice(f"⚠️ 收盤資料更新失敗：`{type(e).__name__}: {str(e)[:200]}`。Run A 會再試一次。", mention=True)
+        return
+    log.info("market data through %s", latest_bar_date())
+
+
+def ensure_fresh(trade_date: str, allow_fetch: bool = True):
+    want = prev_weekday(trade_date)
+    have = latest_bar_date()
+    if have and have >= want:
+        return
+    if allow_fetch:
+        log.info("market data through %s, need %s: fetching", have, want)
+        job_fetch(locked=True)
+        have = latest_bar_date()
+    if not have or have < want:
+        notice(f"⚠️ 市場資料只到 {have}，交易日 {trade_date} 需要 {want} 的收盤；照現有資料繼續。", mention=True)
+
+
+def job_run_a(force: bool = False, fallback: bool = False, now: datetime | None = None, fetch: bool = True,
+              need_datapack: bool = False) -> dict | None:
+    """fallback=True (cron): run only if no Run A exists yet for this trade date. A DataPack arriving after a
+    Run A made without one (estimated book) triggers a rerun on the real account."""
+    from .agent import Harness
+    from .dplan_build import load_datapack
+    from .workflows import day0, daily
+    now = now or now_tpe()
+    td = trade_date_for(now)
+    if not force and not in_window(now, td):
+        log.info("outside the submission window for %s: nothing to do", td)
+        return None
+    if need_datapack and not datapack_sha(td):
+        log.info("no DataPack for %s yet: waiting for the upload (or the 21:15 fallback)", td)
+        return None
+    with lock():
+        rec = ops_record(td).get("run_a")
+        sha = datapack_sha(td)
+        if rec and rec.get("status") == "ok" and not force:
+            if fallback or rec.get("datapack") == sha or sha is None:
+                log.info("Run A for %s already done (%s)", td, rec.get("run_id"))
+                return rec
+        ensure_fresh(td, fetch)
+        dp = load_datapack(td)
+        wf = "day0" if first_day(td, dp) else "daily"
+        notice(f"▶️ Run A 開始：交易日 {td}（{wf}，"
+               + ("使用 DataPack" if dp else "尚未收到 DataPack，帳戶用推估值") + "）")
+        h = Harness()
+        as_of = iso(now)
+        summary = asyncio.run(day0(h, as_of) if wf == "day0" else daily(h, as_of))
+        d = summary.get("dplan") or {}
+        ok = bool(d.get("file"))
+        rec = record(td, "run_a", {"status": "ok" if ok else "failed", "run_id": summary.get("run_id"), "workflow": wf,
+                                   "datapack": sha, "file": d.get("file"), "no_trade": d.get("no_trade"),
+                                   "summary": _brief(summary)})["run_a"]
+        a, b = window(td)
+        if ok:
+            notice(f"✅ **Run A 完成：交易日 {td} 的 D-Plan 已產生**\n{_brief(summary)}\n"
+                   f"請上傳後台並按「送出」（{b:%m-%d %H:%M} 前）。"
+                   + ("" if dp else "\n⚠️ 這版沒有 DataPack，帳戶是推估的；把 DataPack 丟進 Discord 後會自動重跑。"),
+                   mention=True)
+        else:
+            notice(f"❌ **Run A 失敗：交易日 {td} 沒有產生 D-Plan**\n{_brief(summary)}\n請通知開發者。", mention=True)
+        return rec
+
+
+def job_run_b(now: datetime | None = None, fetch: bool = True) -> dict | None:
+    from . import fetch as fetch_mod
+    from .agent import Harness
+    from .marketdb import db
+    from .workflows import daily
+    now = now or now_tpe()
+    td = trade_date_for(now)
+    if td != now.date().isoformat() or not in_window(now, td):
+        log.info("Run B only runs on a trade-date morning before 08:55")
+        return None
+    rec_a = ops_record(td).get("run_a")
+    if not rec_a or rec_a.get("status") != "ok":
+        notice(f"⚠️ 交易日 {td} 沒有成功的 Run A，Run B 改跑完整的 Run A。", mention=True)
+        return job_run_a(force=True, now=now, fetch=fetch)
+    with lock():
+        if fetch:
+            try:
+                mdb = db()
+                log.info("US rows: %s", fetch_mod.yf_us_daily(mdb, "5d"))
+                log.info("TX rows: %s", fetch_mod.taifex_tx(mdb, 2))
+            except Exception as e:
+                log.exception("overnight fetch failed")
+                notice(f"⚠️ Run B 隔夜資料抓取失敗（`{type(e).__name__}`），維持 Run A 版本，不用重新上傳。", mention=True)
+                return record(td, "run_b", {"status": "failed", "error": str(e)[:300]})["run_b"]
+        target = dplan_path(td)
+        keep = target.parent / "versions" / f"{target.stem}.runA.json"
+        if target.exists():
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, keep)
+        summary = asyncio.run(daily(Harness(), iso(now), overnight=True, run_a=rec_a))
+        d = summary.get("dplan") or {}
+        if d.get("file") and d.get("no_trade") and d.get("failure") and not rec_a.get("no_trade") and keep.exists():
+            # the narrative failed and fell back to no-trade: Run A's trade plan is the better submission
+            shutil.copy2(keep, target)
+            d = {**d, "file": None, "restored": True}
+        new = bool(d.get("file"))
+        rec = record(td, "run_b", {"status": "failed" if summary.get("error") else "ok", "run_id": summary.get("run_id"),
+                                   "new_version": new, "summary": _brief(summary)})["run_b"]
+        if new:
+            notice(f"🔁 **Run B 產生新版 D-Plan（交易日 {td}）**\n{_brief(summary)}\n"
+                   "請在 08:55 前重新上傳並按「送出」（以最後一次送出為準）。", mention=True)
+        elif summary.get("error") or d.get("restored"):
+            notice(f"⚠️ Run B 沒有完成（{_brief(summary)[:200]}），維持 Run A 版本，不用重新上傳。")
+        else:
+            notice(f"🌅 Run B：隔夜沒有重大變化，維持 Run A 版本，不用重新上傳。（交易日 {td}）")
+        return rec
+
+
+def job_director(now: datetime | None = None):
+    from .agent import Harness
+    from .workflows import director_refresh
+    with lock():
+        r = asyncio.run(director_refresh(Harness(), iso(now or now_tpe())))
+    if r["status"] == "ok":
+        notice(f"🧭 每週方向報告已更新：regime {r['regime']}、stance {r['stance']}、現金 {r['cash_range']}。"
+               "今晚的 Run A 會請交易員依新方向檢視持股。")
+    else:
+        notice(f"⚠️ 每週方向報告更新失敗（run {r['run_id']}），沿用上一版。", mention=True)
+
+
+def job_remind(now: datetime | None = None):
+    now = now or now_tpe()
+    td = trade_date_for(now)
+    if not in_window(now, td) or datapack_sha(td):
+        return
+    notice(f"⏰ 還沒收到交易日 {td} 的 DataPack。請到後台下載後丟進 Discord；"
+           "21:15 前沒收到，會先用推估帳戶跑 Run A，收到後再自動重跑。", mention=True)
+
+
+def job_keepalive():
+    r = subprocess.run(["pgrep", "-f", "discord_bot.bot"], capture_output=True, text=True)
+    if r.stdout.strip():
+        return
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    out = open(LOG_DIR / "bot.log", "a")
+    subprocess.Popen([str(PY), "-m", "discord_bot.bot"], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
+                     start_new_session=True)
+    log.warning("discord bot was not running: started")
+
+
+def spawn(*args: str) -> None:
+    """Start an ops job in the background (used by the bot), logging to data/logs/ops-<date>.log."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    out = open(LOG_DIR / f"ops-{now_tpe():%Y%m%d}.log", "a")
+    subprocess.Popen([str(PY), "-m", "harness.ops", *args], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
+                     start_new_session=True, env={**os.environ})
+
+
+def status_text(days: int = 4) -> str:
+    bb = _bb()
+    rows = bb._all("SELECT key, MAX(version) AS v FROM artifacts WHERE kind='ops' GROUP BY key ORDER BY key DESC LIMIT ?",
+                   (days,))
+    now = now_tpe()
+    td = trade_date_for(now)
+    a, b = window(td)
+    lines = [f"下一個交易日 {td}：繳交時段 {a:%m-%d %H:%M} → {b:%m-%d %H:%M}"
+             + ("（現在開放中）" if a <= now < b else ""),
+             f"DataPack：{'已收到' if datapack_sha(td) else '尚未收到'}；市場資料到 {latest_bar_date()}"]
+    for r in rows:
+        c = bb.get_artifact("ops", r["key"])["content"]
+        for ph in ("run_a", "run_b"):
+            x = c.get(ph)
+            if x:
+                lines.append(f"`{r['key']}` {ph.replace('_', ' ').upper()} {x.get('status')} @ {x['at'][5:16]}"
+                             f"（run {x.get('run_id')}）{(x.get('summary') or '').splitlines()[0][:60] if x.get('summary') else ''}")
+    busy = (ROOT / "data" / "ops.lock").exists() and _locked(ROOT / "data" / "ops.lock")
+    lines.append("目前有流程在跑" if busy else "目前沒有流程在跑")
+    return "\n".join(lines)
+
+
+def _locked(p: Path) -> bool:
+    if not p.exists():
+        return False
+    with open(p) as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+
+
+def install_cron() -> str:
+    """Replace our block in the user's crontab (other entries are kept). Cron runs in the system zone, Asia/Taipei."""
+    run = f"cd {ROOT} && {PY} -m harness.ops"
+    block = "\n".join(f"{line} >> {LOG_DIR}/ops-cron.log 2>&1" for line in CRON.format(run=run).strip().splitlines())
+    cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
+    if CRON_MARK in cur:
+        head, _, rest = cur.partition(CRON_MARK)
+        cur = head + rest.partition(CRON_END)[2].lstrip("\n")
+    new = cur.rstrip("\n") + ("\n" if cur.strip() else "") + f"{CRON_MARK}\n{block}\n{CRON_END}\n"
+    subprocess.run(["crontab", "-"], input=new, text=True, check=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    return new
+
+
+def rehearse(as_of: str, with_b: bool = True):
+    """Run A (and Run B the next morning) against a copy of the blackboard, writing D-Plans to out/rehearsal/.
+    Data is not fetched; the market DB is only read. The bot does not see any of it."""
+    base = ROOT / "data" / "rehearsal"
+    base.mkdir(parents=True, exist_ok=True)
+    import sqlite3
+    (base / "harness.sqlite").unlink(missing_ok=True)
+    src, dst = sqlite3.connect(ROOT / settings()["paths"]["blackboard"]), sqlite3.connect(base / "harness.sqlite")
+    src.backup(dst)      # consistent copy while the bot is writing
+    src.close()
+    dst.close()
+    cfg = yaml.safe_load((ROOT / "config.yaml").read_text())
+    out = ROOT / "out" / "rehearsal" / "dplan"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    for p in (ROOT / cfg["paths"]["dplan_dir"]).glob("D-Plan_*.json"):   # earlier plans: the book is projected from them
+        shutil.copy2(p, out / p.name)
+    first = min((p.stem.rsplit("_", 1)[1] for p in out.glob("D-Plan_*.json")), default=as_of[:10])
+    cfg["paths"] |= {"blackboard": str((base / "harness.sqlite").relative_to(ROOT)), "dplan_dir": str(out.relative_to(ROOT))}
+    cfg["ops"] = {**cfg.get("ops", {}), "rehearsal": True, "prelim_start": first}
+    (base / "config.yaml").write_text(yaml.safe_dump(cfg, allow_unicode=True))
+    env = {**os.environ, "HARNESS_CONFIG": str(base / "config.yaml")}
+    t_a = datetime.fromisoformat(as_of)
+    cmds = [["run-a", "--force", "--no-fetch", "--now", t_a.isoformat()]]
+    if with_b:
+        td = trade_date_for(t_a)
+        cmds.append(["run-b", "--no-fetch", "--now", f"{td}T05:30:00+08:00"])
+    for c in cmds:
+        log.info("rehearsal: %s", " ".join(c))
+        subprocess.run([str(PY), "-m", "harness.ops", *c], cwd=ROOT, env=env, check=False)
+    print(subprocess.run([str(PY), "-m", "harness.ops", "status"], cwd=ROOT, env=env, capture_output=True,
+                         text=True).stdout)
+    print("D-Plans:", sorted(p.name for p in out.rglob("*.json")))
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    ap = argparse.ArgumentParser(prog="harness.ops")
+    ap.add_argument("job", choices=["fetch", "run-a", "run-b", "director", "remind", "keepalive", "status",
+                                    "install-cron", "rehearse"])
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--fallback", action="store_true")
+    ap.add_argument("--no-fetch", action="store_true")
+    ap.add_argument("--need-datapack", action="store_true")
+    ap.add_argument("--now", default=None, help="pretend clock (ISO, +08:00)")
+    ap.add_argument("--as-of", default=None)
+    ap.add_argument("--no-b", action="store_true")
+    a = ap.parse_args()
+    now = datetime.fromisoformat(a.now) if a.now else None
+    if a.job == "fetch":
+        job_fetch()
+    elif a.job == "run-a":
+        print(json.dumps(job_run_a(force=a.force, fallback=a.fallback, now=now, fetch=not a.no_fetch,
+                                   need_datapack=a.need_datapack),
+                         ensure_ascii=False, indent=1, default=str))
+    elif a.job == "run-b":
+        print(json.dumps(job_run_b(now=now, fetch=not a.no_fetch), ensure_ascii=False, indent=1, default=str))
+    elif a.job == "director":
+        job_director(now)
+    elif a.job == "remind":
+        job_remind(now)
+    elif a.job == "keepalive":
+        job_keepalive()
+    elif a.job == "status":
+        print(status_text())
+    elif a.job == "install-cron":
+        print(install_cron())
+    elif a.job == "rehearse":
+        rehearse(a.as_of or iso(), with_b=not a.no_b)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

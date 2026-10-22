@@ -46,7 +46,7 @@ stocks with NT$1B of virtual capital. Prelims run 2026-10-26 → 11-27 (24 tradi
   core / satellite / ballast (financials & telecom) / cash structure. The AI sleeves are always ≥ 60%.
 - LLM: Qwen via a hosted API (`model_provider: "alibaba"`), pinned version, temperature 0. Convert output to
   Traditional Chinese with OpenCC `s2twp`.
-- Infra: cloud VM in a Taiwan region, with systemd timers for Run A (~20:00) and Run B (~05:30).
+- Infra: this server, with cron jobs from `harness/ops.py` (Run A when the DataPack arrives, fallback 21:15; Run B 05:45).
   A Discord bot (`discord_bot/`, run with `.venv-linux`) fronts the Concierge: questions, DataPack in, data
   requests, D-Plan out. Manual upload + 送出. Uploads are data only and restricted (not sent to the LLM) by default.
 - Institutional research reports are available → signal A6 (revision-based). Reports are copyrighted: never commit

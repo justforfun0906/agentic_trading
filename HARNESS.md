@@ -152,6 +152,16 @@ Run 10-24/25 on data through the 10-23 close. Submit after 10-25 19:30 for trade
      TEAM_043's three defects caught).
 
 ### 6.2 Daily maintenance
+Built: `harness/ops.py` (cron jobs, `python -m harness.ops install-cron`; logs in `data/logs/`).
+The window for trade date T opens at 19:30 on the **calendar** day before T (Monday's opens Sunday), so Run A runs
+Sun–Thu evenings and Run B Mon–Fri mornings. Schedule (Asia/Taipei): fetch 17:30 and 19:10; Run A starts when the
+DataPack arrives in Discord (or 19:35 if it is already there), fallback 21:15 / 23:30 on a book projected from the
+last DataPack plus the D-Plans since (`dplan_build.projected_book`), rerun automatically when the DataPack arrives;
+reminder 20:45; Run B 05:45 (US close + TX night session, higher bar; no major change → Run A's plan stands, a failed
+Run B never replaces it; Run A's file is kept in `out/dplan/versions/`); Director Sun 18:30; bot keepalive every
+10 min. One file lock serialises every job. Messages for people are `notice` artifacts the bot posts, tagging the
+uploaders when someone has to act. `python -m harness.ops rehearse --as-of …` runs Run A + Run B against a copy of
+the blackboard into `out/rehearsal/`.
 - **Run A (~20:00, T-1):**
   1. Fetch prices, flows, news and reports, and load the DataPack. Quant updates the DB and indicators.
   2. **Sentinel** classifies changes for each holding and the watchlist:

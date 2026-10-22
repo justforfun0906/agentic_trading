@@ -12,7 +12,7 @@ from datetime import timedelta
 import pandas as pd
 
 from . import datapack as dp_mod
-from .config import code_version, iso, settings
+from .config import ROOT, code_version, iso, settings
 from .dplan import Book, cash_after, derive_orders, posture_of, target_shares, validate
 from .facts import FactBook
 
@@ -40,6 +40,10 @@ def book_from(datapack: dict | None, sdk, trade_date: str, extra_codes: list[str
         holdings = {h["code"]: int(h["shares"]) for h in datapack.get("holdings") or [] if h.get("shares")}
         dp_close = {h["code"]: h["close_price"] for h in datapack.get("holdings") or [] if h.get("close_price")}
         book = Book(datapack["team_id"], trade_date, float(acct["nav_tradable"]), float(acct["cash"]), holdings)
+    elif (proj := projected_book(sdk, trade_date)) is not None:
+        book, note = proj
+        dp_close = {}
+        notes.append(note)
     else:
         if datapack and datapack.get("trade_date") != trade_date:
             notes.append(f"DataPack is for {datapack.get('trade_date')}, not {trade_date}: using the starting book")
@@ -199,6 +203,58 @@ def metadata(h, run_id: int, started: str) -> dict:
             "input_tokens": sum(r["input_tokens"] or 0 for r in rows),
             "output_tokens": sum(r["output_tokens"] or 0 for r in rows),
             "tool_use_count": sum(r["tool_calls"] or 0 for r in rows)}
+
+
+FEE, TAX = 0.001425, 0.003
+
+
+def projected_book(sdk, trade_date: str) -> tuple[Book, str] | None:
+    """No DataPack for `trade_date` yet: start from the latest earlier DataPack and apply every D-Plan written for
+    the days since, as if filled at that day's close (the real fill is the VWAP). NAV is revalued at the last
+    close. With no DataPack yet, start from the starting book (NT$1B cash) on the first prelim day. None when there
+    is nothing to project (then the starting book applies as is)."""
+    team = settings()["team_id"]
+    start = str(settings().get("ops", {}).get("prelim_start", "2026-10-26"))   # earlier D-Plans are dry runs
+    packs = sorted(p for p in dp_mod.DIR.glob(f"DataPack_{team}_*.json")
+                   if start <= p.stem.rsplit("_", 1)[1] < trade_date)
+    dp = json.loads(packs[-1].read_text()) if packs else None
+    if dp and dp.get("account"):
+        hold = {h["code"]: int(h["shares"]) for h in dp.get("holdings") or [] if h.get("shares")}
+        cash, base = float(dp["account"]["cash"]), dp["trade_date"]
+        base_label = f"DataPack {base}"
+    else:   # no DataPack at all yet: the starting account
+        hold, cash, base, base_label = {}, 1_000_000_000.0, start, "the starting book"
+    applied = []
+    for f in sorted((ROOT / settings()["paths"]["dplan_dir"]).glob(f"D-Plan_{team}_*.json")):
+        d = f.stem.rsplit("_", 1)[1]
+        if not (base <= d < trade_date):
+            continue
+        plan = json.loads(f.read_text())
+        px = sdk.bars_many(sorted({o["ticker"] for o in plan.get("orders", [])}), "1d", start=d, end=d, adjusted=False)
+        close = dict(zip(px.symbol, px.close)) if not px.empty else {}
+        for o in plan.get("orders", []):
+            p = close.get(o["ticker"])
+            if p is None:
+                continue
+            q = int(o["shares"])
+            if o["side"] == "BUY":
+                hold[o["ticker"]] = hold.get(o["ticker"], 0) + q
+                cash -= q * p * (1 + FEE)
+            else:
+                hold[o["ticker"]] = hold.get(o["ticker"], 0) - q
+                cash += q * p * (1 - FEE - TAX)
+        applied.append(d)
+    if not applied and base_label == "the starting book":
+        return None
+    hold = {k: v for k, v in hold.items() if v > 0}
+    end = (pd.Timestamp(trade_date) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    raw = sdk.bars_many(sorted(hold), "1d", start=(pd.Timestamp(trade_date) - pd.Timedelta(days=12)).strftime("%Y-%m-%d"),
+                        end=end, adjusted=False) if hold else pd.DataFrame()
+    last = raw.sort_values("ts").groupby("symbol").tail(1).set_index("symbol").close.to_dict() if not raw.empty else {}
+    nav = cash + sum(q * last.get(c, 0.0) for c, q in hold.items())
+    note = (f"no DataPack for {trade_date}: book projected from {base_label} plus the D-Plans for "
+            f"{applied or 'no later day'} (fills assumed at the close); replace with the real DataPack when it arrives")
+    return Book(team, trade_date, nav, cash, hold), note
 
 
 def load_datapack(trade_date: str) -> dict | None:

@@ -16,6 +16,7 @@ Humans supply data only. Nothing said to the bot reaches the decision agents as 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -29,7 +30,7 @@ import discord
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from harness import concierge, datapack  # noqa: E402  (loads .env and discord_bot/.env)
+from harness import concierge, datapack, ops  # noqa: E402  (loads .env and discord_bot/.env)
 from harness.agent import Harness  # noqa: E402
 from harness.data import docs  # noqa: E402
 from harness.config import universe  # noqa: E402
@@ -59,6 +60,7 @@ HELP = """**Agent 基金經理人 · 管家**
   自動判斷類型、券商、日期、標的、評等、目標價、預估數字並歸檔
   （預設 restricted：全文不送進 LLM，Agent 只看到上述欄位；確認授權後才加 `public`）
 - `!docs [代號|report|transcript|estimates]` 查看已歸檔資料　`!retag <doc編號> [類型] [代號...] [public|restricted]` 修正分類
+- `!ops` 排程狀態（下一個交易日、繳交時段、Run A/B 結果）　`!run a|b|director|fetch` 立即執行
 - `!status` 系統狀態　`!summary [run]` 流程摘要　`!requests` 待補資料
 - `!dplan [日期]` 取得 D-Plan　`!strategy` 策略說明文件 PDF　`!datapack` 最新 DataPack　`!bloomberg` / `!cmoney` 資料範本　`!here` 設為通知頻道　`!reset` 清除對話"""
 
@@ -110,7 +112,8 @@ PRELIM_START = "2026-10-26"   # first contest trade date; earlier D-Plans are dr
 def dplan_note(name: str) -> str:
     m = re.search(r"_(\d{4}-\d{2}-\d{2})\.json$", name)
     if m and m.group(1) < PRELIM_START:
-        return f"（交易日 {m.group(1)} 早於初賽首日 {PRELIM_START}：這是演練，**不需要上傳**）"
+        return (f"（交易日 {m.group(1)} 在初賽首日 {PRELIM_START} 之前：後台測試期，不計成績；"
+                "可上傳練習，流程與正式相同）")
     return "（請在 T-1 19:30 ~ T 08:55 上傳後台並按「送出」）"
 
 
@@ -135,6 +138,10 @@ class ConciergeBot(discord.Client):
             self.state["last_run_id"] = r["id"] if r else 0
             self.state["dplans"] = [p.name for p in concierge.dplan_files()]
         self.state.setdefault("strategy_pdfs", [])
+        if "last_notice_id" not in self.state:
+            r = self.h.bb._all("SELECT COALESCE(MAX(id), 0) AS m FROM artifacts WHERE kind='notice'")
+            self.state["last_notice_id"] = r[0]["m"]
+        self.state.setdefault("dplan_sha", {})
         save_state(self.state)
 
     async def setup_hook(self):
@@ -172,9 +179,24 @@ class ConciergeBot(discord.Client):
             await send(ch, f"📊 **流程 #{r['id']} 完成**\n{text}")
             self.state["last_run_id"] = r["id"]
             save_state(self.state)
+        for r in self.h.bb._all("SELECT id, content FROM artifacts WHERE kind='notice' AND id > ? ORDER BY id",
+                                (self.state["last_notice_id"],)):
+            n = json.loads(r["content"])
+            tags = " ".join(f"<@{u}>" for u in sorted(ALLOWED_USERS)) if n.get("mention") else ""
+            await send(ch, (tags + "\n" if tags else "") + n["text"])
+            self.state["last_notice_id"] = r["id"]
+            save_state(self.state)
         for p in concierge.dplan_files():
-            if p.name not in self.state.setdefault("dplans", []):
-                await send(ch, f"📄 新的 D-Plan：`{p.name}`{dplan_note(p.name)}", file=discord.File(p))
+            sha = hashlib.sha256(p.read_bytes()).hexdigest()[:12]
+            seen = self.state["dplan_sha"].get(p.name)
+            if seen is None and p.name in self.state.setdefault("dplans", []):
+                self.state["dplan_sha"][p.name] = sha      # announced before versions were tracked
+                save_state(self.state)
+                continue
+            if seen != sha:
+                label = "新的 D-Plan" if seen is None else "D-Plan 新版本"
+                await send(ch, f"📄 {label}：`{p.name}`{dplan_note(p.name)}", file=discord.File(p))
+                self.state["dplan_sha"][p.name] = sha
                 self.state["dplans"].append(p.name)
                 save_state(self.state)
         for p in concierge.strategy_files():
@@ -249,6 +271,10 @@ class ConciergeBot(discord.Client):
                 dp = datapack.latest()
                 await send(message.channel, concierge.datapack_text(dp, *datapack.validate(dp), "saved") if dp
                            else "尚未上傳 DataPack。", message)
+            elif cmd == "!ops":
+                await send(message.channel, await asyncio.to_thread(ops.status_text), message)
+            elif cmd == "!run":
+                await self.handle_run(message, rest.strip().lower())
             elif cmd == "!docs":
                 await send(message.channel, docs_text(rest.strip()), message)
             elif cmd == "!retag":
@@ -320,6 +346,15 @@ class ConciergeBot(discord.Client):
                                     "warnings": warnings})
             saved = p.name
         await send(message.channel, concierge.datapack_text(dp, errors, warnings, saved), message)
+        if saved:
+            now = ops.now_tpe()
+            td = ops.trade_date_for(now)
+            if dp["trade_date"] == td and ops.in_window(now, td):
+                ops.spawn("run-a")
+                await message.reply(f"▶️ 已啟動交易日 {td} 的 Run A（約 5–20 分鐘），完成後會在通知頻道發 D-Plan。")
+            else:
+                await message.reply(f"（DataPack 是 {dp['trade_date']} 的；目前的繳交時段是交易日 {td}，"
+                                    "不會自動啟動 Run A。）")
 
     async def _store_files(self, message: discord.Message, folder: str | None, *, title: str, tickers: list[str],
                            restricted: bool, fields: dict, note: str = "") -> list[str]:
@@ -434,6 +469,19 @@ class ConciergeBot(discord.Client):
                                              restricted=not public, fields={}, note=note)
             lines.append("分類有誤可用 `!retag <doc編號> [report|transcript|estimates|data] [代號...]` 修正。")
         await send(message.channel, "\n".join(lines), message)
+
+    async def handle_run(self, message: discord.Message, what: str):
+        """Start a scheduled job now. Starting a run is operations, not a decision: the agents still decide."""
+        if not await self.check_uploader(message):
+            return
+        jobs = {"a": ("run-a", "--force"), "b": ("run-b",), "director": ("director",), "fetch": ("fetch",)}
+        if what not in jobs:
+            await message.reply("用法：`!run a`（重跑 Run A）、`!run b`、`!run director`、`!run fetch`")
+            return
+        if await asyncio.to_thread(ops._locked, ops.ROOT / "data" / "ops.lock"):
+            await message.reply("已經有流程在跑，這個工作會排在它後面。")
+        ops.spawn(*jobs[what])
+        await message.reply(f"▶️ 已啟動 `{' '.join(jobs[what])}`，進度與結果會發在通知頻道（`!ops` 查看狀態）。")
 
     async def handle_retag(self, message: discord.Message, rest: str):
         if not await self.check_uploader(message):

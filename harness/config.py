@@ -21,7 +21,8 @@ load_dotenv(ROOT / "discord_bot" / ".env")
 
 @lru_cache
 def settings() -> dict:
-    return yaml.safe_load((ROOT / "config.yaml").read_text())
+    """config.yaml, or the file named by HARNESS_CONFIG (rehearsals point the blackboard and D-Plan dir elsewhere)."""
+    return yaml.safe_load(Path(os.environ.get("HARNESS_CONFIG") or ROOT / "config.yaml").read_text())
 
 
 @lru_cache

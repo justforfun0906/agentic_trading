@@ -108,24 +108,38 @@ async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict
     return summary
 
 
-async def daily(h: Harness, as_of: str) -> dict:
-    """Sentinel → (major changes) Bull/Bear refresh → Trader decision. An empty decision = no-trade day."""
-    run_id = h.start_run("daily", as_of)
+OVERNIGHT_TASK = ("隔夜檢查（Run B）：昨晚 Run A 之後新增的資料只有美股收盤與台指期夜盤。判斷它們是否對持股或市場方向"
+                  "構成重大變化；門檻比 Run A 高，只有明顯衝擊（例如費半或輝達大跌、夜盤大幅偏離）才算 major。"
+                  "Run A 的決定在背景資料 run_a。")
+
+
+async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | None = None) -> dict:
+    """Sentinel → (major changes) Bull/Bear refresh → Trader decision. An empty decision = no-trade day.
+    overnight=True is Run B: with no major change it writes nothing, so Run A's D-Plan stays the submitted one."""
+    run_id = h.start_run("daily", as_of, {"phase": "B" if overnight else "A"})
     started = iso()
-    summary: dict = {"run_id": run_id}
+    summary: dict = {"run_id": run_id, "phase": "B" if overnight else "A"}
     try:
         port = h.bb.get_artifact("portfolio", "current")
         if port is None:
             raise RuntimeError("no current portfolio; run day0 first")
         held = [x["ticker"] for x in port["content"]["holdings"]]
         listed = {r["code"] for r in run_screen(h, run_id, as_of, held)[0] if r["in_list"]}
-        s = await h.run_agent("sentinel", "檢查今天的新資料是否對持股或市場方向構成重大變化。", run_id,
-                              context={"holdings": held})
+        s = await h.run_agent("sentinel", OVERNIGHT_TASK if overnight else "檢查今天的新資料是否對持股或市場方向構成重大變化。",
+                              run_id, context={"holdings": held, **({"run_a": run_a} if overnight else {})})
         if s.status != "ok":
             raise RuntimeError(f"sentinel failed: {s.result}")
-        h.bb.put_artifact(run_id, "sentinel", "sentinel_report", as_of[:10], s.result)
+        h.bb.put_artifact(run_id, "sentinel", "sentinel_report", as_of[:10] + ("B" if overnight else ""), s.result)
         major = [i for i in s.result["items"] if i["level"] == "major"]
+        d = h.bb.get_artifact("direction_report", "current")
+        if not overnight and d and d["created_at"] > port["created_at"]:
+            # the weekly Director refresh: the Trader reviews the book against the new direction
+            major.append({"scope": "market", "level": "major", "reason": "本週持股方向報告已更新，請依新方向檢視配置與現金"})
         summary["major"] = [(i["scope"], i["reason"]) for i in major]
+        if not major and overnight:
+            summary["decision"] = "keep_run_a"
+            h.bb.end_run(run_id, "ok")
+            return summary
         if not major:
             summary["decision"] = "no_trade"
             summary["dplan"] = await make_dplan(h, run_id, as_of, None, (0.0, 0.25), started,
@@ -152,7 +166,9 @@ async def daily(h: Harness, as_of: str) -> dict:
             if u.get("ticker") and u.get("thesis"):
                 h.bb.put_artifact(run_id, "trader", "thesis", u["ticker"], u["thesis"])
         summary["decision"] = t.result
-        if not t.result["changes"]:
+        if not t.result["changes"] and overnight:
+            summary["decision"] = "keep_run_a"     # Run A's plan already holds everything as is
+        elif not t.result["changes"]:
             summary["dplan"] = await make_dplan(h, run_id, as_of, None, (0.0, 0.25), started,
                                                 failure="交易員判斷維持現有部位")
         else:
@@ -165,16 +181,53 @@ async def daily(h: Harness, as_of: str) -> dict:
             weights.update({k: 0.0 for k, v in targets.items() if v == 0})
             summary["compliance_notes"] = cnotes
             summary["dplan"] = await make_dplan(h, run_id, as_of, weights, (0.0, 0.25), started)
-        h.bb.end_run(run_id, "ok" if summary["dplan"]["file"] else "failed")
+            if summary["dplan"]["file"] and not summary["dplan"]["no_trade"]:
+                h.bb.put_artifact(run_id, "trader", "portfolio", "current",
+                                  updated_portfolio(port["content"], weights, t.result))
+        h.bb.end_run(run_id, "ok" if summary.get("decision") == "keep_run_a" or summary["dplan"]["file"] else "failed")
     except Exception as e:
         log.exception("daily failed")
         summary["error"] = str(e)
+        if overnight:      # Run B never replaces Run A's plan with a fallback
+            h.bb.end_run(run_id, "failed")
+            return summary
         try:
             summary["dplan"] = await make_dplan(h, run_id, as_of, None, (0.0, 0.25), started, failure=str(e)[:80])
         except Exception as e2:
             summary["dplan_error"] = str(e2)
         h.bb.end_run(run_id, "failed")
     return summary
+
+
+async def director_refresh(h: Harness, as_of: str) -> dict:
+    """Weekly: the Director rewrites the direction report; the next Run A has the Trader review against it."""
+    run_id = h.start_run("director", as_of)
+    d = await h.run_agent("director", "每週更新：根據最新資料重寫本基金的持股方向報告（regime、stance、各部位權重區間、"
+                                      "現金區間）。與上一版差異大時，在 change_triggers 說明原因。", run_id,
+                          context={"previous": (h.bb.get_artifact("direction_report", "current") or {}).get("content")})
+    if d.status == "ok":
+        h.bb.put_artifact(run_id, "director", "direction_report", "current", d.result)
+    h.bb.end_run(run_id, d.status)
+    return {"run_id": run_id, "status": d.status,
+            **({k: d.result[k] for k in ("regime", "stance", "cash_range")} if d.status == "ok" else {})}
+
+
+def updated_portfolio(port: dict, weights: dict[str, float], decision: dict) -> dict:
+    """The target portfolio after a daily trade: new weights, sold names dropped, bought names added."""
+    theses = {u["ticker"]: u["thesis"] for u in decision.get("thesis_updates", []) if u.get("ticker")}
+    sleeve = {c["ticker"]: c.get("sleeve") for c in decision["changes"] if c.get("ticker")}
+    old = {x["ticker"]: x for x in port["holdings"]}
+    holdings = []
+    for t, w in sorted(weights.items(), key=lambda kv: -kv[1]):
+        if w <= 0:
+            continue
+        x = dict(old.get(t) or {"ticker": t, "sleeve": sleeve.get(t) or "satellite"})
+        x["target_weight"] = w
+        if t in theses:
+            x["thesis"] = theses[t]
+        holdings.append(x)
+    return {**port, "holdings": holdings, "cash_target": max(0.0, 1 - sum(x["target_weight"] for x in holdings)),
+            "rationale": decision.get("rationale", port.get("rationale"))}
 
 
 def current_weights(port: dict) -> dict[str, float]:
@@ -432,6 +485,6 @@ async def make_dplan(h: Harness, run_id: int, as_of: str, targets: dict[str, flo
         notes.append(f"plan failed validation; saved to {rej}")
     record = {"trade_date": trade_date, "file": out, "issues": [str(i) for i in issues], "notes": notes,
               "n_orders": len(plan["orders"]), "posture": plan["market_view"]["posture"],
-              "datapack": bool(dpk)}
+              "datapack": bool(dpk), "no_trade": not decisions, "failure": failure}
     h.bb.put_artifact(run_id, "code", "dplan", trade_date, {**record, "plan": plan})
     return record
