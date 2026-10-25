@@ -424,7 +424,10 @@ def rehearse(as_of: str, with_b: bool = True):
     out.mkdir(parents=True)
     for p in (ROOT / cfg["paths"]["dplan_dir"]).glob("D-Plan_*.json"):   # earlier plans: the book is projected from them
         shutil.copy2(p, out / p.name)
-    first = min((p.stem.rsplit("_", 1)[1] for p in out.glob("D-Plan_*.json")), default=as_of[:10])
+    # during the prelims the real start applies (earlier plans are dry runs); before them, replay the dry runs
+    td = trade_date_for(datetime.fromisoformat(as_of))
+    first = prelim_start() if td >= prelim_start() else \
+        min((p.stem.rsplit("_", 1)[1] for p in out.glob("D-Plan_*.json")), default=as_of[:10])
     cfg["paths"] |= {"blackboard": str((base / "harness.sqlite").relative_to(ROOT)), "dplan_dir": str(out.relative_to(ROOT))}
     cfg["ops"] = {**cfg.get("ops", {}), "rehearsal": True, "prelim_start": first}
     (base / "config.yaml").write_text(yaml.safe_dump(cfg, allow_unicode=True))
