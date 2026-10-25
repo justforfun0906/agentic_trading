@@ -147,9 +147,10 @@ def latest_bar_date() -> str | None:
     return str(r)[:10] if r else None
 
 
-def prev_weekday(trade_date: str) -> str:
+def prev_trade_date(trade_date: str) -> str:
+    from .dplan_build import is_trading_day
     d = datetime.fromisoformat(trade_date).date() - timedelta(days=1)
-    while d.weekday() >= 5:
+    while not is_trading_day(d):
         d -= timedelta(days=1)
     return d.isoformat()
 
@@ -192,18 +193,20 @@ def job_fetch(locked: bool = False):
     if not locked:
         with lock(wait_s=1800):
             return job_fetch(locked=True)
-    from . import fetch
+    from . import fetch, marketdb
     try:
         fetch.daily()
     except Exception as e:
         log.exception("fetch failed")
         notice(f"⚠️ 收盤資料更新失敗：`{type(e).__name__}: {str(e)[:200]}`。Run A 會再試一次。", mention=True)
         return
+    finally:
+        marketdb.close()
     log.info("market data through %s", latest_bar_date())
 
 
 def ensure_fresh(trade_date: str, allow_fetch: bool = True):
-    want = prev_weekday(trade_date)
+    want = prev_trade_date(trade_date)
     have = latest_bar_date()
     if have and have >= want:
         return
@@ -268,7 +271,7 @@ def job_run_a(force: bool = False, fallback: bool = False, now: datetime | None 
 def job_run_b(now: datetime | None = None, fetch: bool = True) -> dict | None:
     from . import fetch as fetch_mod
     from .agent import Harness
-    from .marketdb import db
+    from .marketdb import close as close_db, db
     from .workflows import daily
     now = now or now_tpe()
     td = trade_date_for(now)
@@ -289,6 +292,8 @@ def job_run_b(now: datetime | None = None, fetch: bool = True) -> dict | None:
                 log.exception("overnight fetch failed")
                 notice(f"⚠️ Run B 隔夜資料抓取失敗（`{type(e).__name__}`），維持 Run A 版本，不用重新上傳。", mention=True)
                 return record(td, "run_b", {"status": "failed", "error": str(e)[:300]})["run_b"]
+            finally:
+                close_db()
         target = dplan_path(td)
         keep = target.parent / "versions" / f"{target.stem}.runA.json"
         if target.exists():

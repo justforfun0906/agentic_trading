@@ -179,3 +179,12 @@ def db() -> MarketDB:
     if _db is None:
         _db = MarketDB()
     return _db
+
+
+def close():
+    """Release this process's writer. DuckDB refuses a second connection to the same file with another
+    configuration, so the agents' read-only SDK can't open the DB while it is held (Run A fetches first)."""
+    global _db
+    if _db is not None:
+        _db.conn.close()
+        _db = None

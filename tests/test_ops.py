@@ -9,22 +9,30 @@ def t(s):
 
 
 def test_window_opens_the_calendar_day_before():
-    # Monday 10-26: the window opens Sunday 19:30 and closes Monday 08:55 (rules: 前一日 19:30 ~ 當日 08:55)
-    assert ops.trade_date_for(t("2026-10-25T20:00")) == "2026-10-26"
-    assert ops.in_window(t("2026-10-25T19:30"), "2026-10-26")
-    assert not ops.in_window(t("2026-10-25T19:29"), "2026-10-26")
-    assert ops.in_window(t("2026-10-26T08:54"), "2026-10-26")
-    assert not ops.in_window(t("2026-10-26T08:55"), "2026-10-26")
+    # Monday 11-02: the window opens Sunday 19:30 and closes Monday 08:55 (rules: 前一日 19:30 ~ 當日 08:55)
+    assert ops.trade_date_for(t("2026-11-01T20:00")) == "2026-11-02"
+    assert ops.in_window(t("2026-11-01T19:30"), "2026-11-02")
+    assert not ops.in_window(t("2026-11-01T19:29"), "2026-11-02")
+    assert ops.in_window(t("2026-11-02T08:54"), "2026-11-02")
+    assert not ops.in_window(t("2026-11-02T08:55"), "2026-11-02")
     # Friday evening is for Monday, outside Monday's window: Run A does nothing then
-    assert ops.trade_date_for(t("2026-10-23T20:00")) == "2026-10-26"
-    assert not ops.in_window(t("2026-10-23T20:00"), "2026-10-26")
+    assert ops.trade_date_for(t("2026-10-30T20:00")) == "2026-11-02"
+    assert not ops.in_window(t("2026-10-30T20:00"), "2026-11-02")
     # Run B on a trade-date morning is for that same day
     assert ops.trade_date_for(t("2026-10-27T05:30")) == "2026-10-27"
 
 
-def test_prev_weekday():
-    assert ops.prev_weekday("2026-10-26") == "2026-10-23"
-    assert ops.prev_weekday("2026-10-27") == "2026-10-26"
+def test_market_holidays_are_skipped():
+    # 10-26 is the 光復節 make-up holiday: the first trade date is 10-27, its window opens 10-26 19:30
+    assert ops.trade_date_for(t("2026-10-25T20:00")) == "2026-10-27"
+    assert ops.trade_date_for(t("2026-10-26T05:45")) == "2026-10-27"
+    assert not ops.in_window(t("2026-10-25T23:30"), "2026-10-27")
+    assert ops.in_window(t("2026-10-26T19:35"), "2026-10-27")
+
+
+def test_prev_trade_date():
+    assert ops.prev_trade_date("2026-10-27") == "2026-10-22"   # 10-23 closed, 10-26 holiday
+    assert ops.prev_trade_date("2026-10-28") == "2026-10-27"
 
 
 def test_updated_portfolio():

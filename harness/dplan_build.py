@@ -21,12 +21,17 @@ MAX_REFS = {"premise": 10, "inference": 8, "reason": 5, "basis": 10}
 
 
 # --- calendar and book -----------------------------------------------------------------------------------
+def is_trading_day(d) -> bool:
+    """A weekday not listed in config `market_closed`."""
+    return d.weekday() < 5 and d.isoformat() not in set(settings().get("market_closed") or [])
+
+
 def next_trade_date(as_of: str) -> str:
-    """The trading day a plan made at `as_of` is for: same day before 08:55, else the next weekday.
-    (No TW market holidays fall in the 10-26 → 11-27 prelims; the DataPack's trade_date wins when present.)"""
+    """The trading day a plan made at `as_of` is for: same day before 08:55, else the next trading day.
+    (The DataPack's trade_date wins when present.)"""
     ts = pd.Timestamp(as_of)
     d = ts.date() if (ts.hour, ts.minute) < (8, 55) else ts.date() + timedelta(days=1)
-    while d.weekday() >= 5:
+    while not is_trading_day(d):
         d += timedelta(days=1)
     return d.isoformat()
 

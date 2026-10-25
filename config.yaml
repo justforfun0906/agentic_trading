@@ -3,6 +3,10 @@
 team_id: TEAM_11980
 timezone: "+08:00"
 
+# Weekdays with no TW trading (TWSE holidaySchedule + unscheduled closures). 10-23: no TWSE data at all (closed);
+# 10-26: 光復節 make-up holiday, so the first prelim trade date is 10-27 (rules: its window opens 10-26 19:30).
+market_closed: ["2026-10-23", "2026-10-26", "2026-12-25"]
+
 paths:
   market_db: data/market.duckdb
   docs_db: data/docs.sqlite
