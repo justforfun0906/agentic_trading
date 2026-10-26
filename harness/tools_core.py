@@ -74,7 +74,7 @@ class NoArgs(BaseModel):
 
 @core_tool("read_messages", "Read your unread messages from colleagues.", NoArgs)
 async def read_messages(ctx: ToolContext, a: NoArgs):
-    return ctx.harness.bb.inbox(ctx.agent.name)
+    return ctx.harness.bb.inbox(ctx.agent.name, run_id=ctx.run_id)
 
 
 class HumanDataArgs(BaseModel):
@@ -166,6 +166,53 @@ async def read_artifact(ctx: ToolContext, a: ReadArtifactArgs):
     if art is None:
         raise KeyError(f"no artifact {a.kind}/{a.key}")
     return {k: art[k] for k in ("kind", "key", "version", "agent", "created_at", "content")}
+
+
+class PortfolioOverviewArgs(BaseModel):
+    version: int | None = Field(None, description="Portfolio version (latest if omitted)")
+
+
+@core_tool("portfolio_overview", "Holdings count, total weight, cash, per-sleeve weights and the rule checks "
+           "(20–30 stocks, cash 0–25%, 2330 ≤ 25%, others ≤ 10%), computed by code, for the trader's portfolio and "
+           "for the latest D-Plan file. Use these numbers; never add weights up yourself.", PortfolioOverviewArgs)
+async def portfolio_overview(ctx: ToolContext, a: PortfolioOverviewArgs):
+    from .dplan_build import next_trade_date
+    out: dict = {}
+    start = str(settings().get("ops", {}).get("prelim_start", ""))
+    art = ctx.harness.bb.get_artifact("portfolio", "current", a.version)
+    if art:
+        hs = [h for h in art["content"].get("holdings") or [] if (h.get("target_weight") or 0) > 0]
+        w = {h["ticker"]: float(h["target_weight"]) for h in hs}
+        sleeves: dict = {}
+        for h in hs:
+            sl = sleeves.setdefault(h.get("sleeve") or "?", {"n": 0, "weight": 0.0, "tickers": []})
+            sl["n"] += 1
+            sl["weight"] = round(sl["weight"] + float(h["target_weight"]), 4)
+            sl["tickers"].append(h["ticker"])
+        total = round(sum(w.values()), 4)
+        out["portfolio"] = {
+            "version": art["version"], "created_at": art["created_at"],
+            "dry_run": bool(start) and art["created_at"][:10] < start,   # before the prelims: a rehearsal book
+            "n_holdings": len(w), "total_weight": total, "cash": round(1 - total, 4),
+            "cash_target_stated": art["content"].get("cash_target"), "sleeves": sleeves,
+            "weights": dict(sorted(w.items(), key=lambda kv: -kv[1])),
+            "checks": {"n_20_30": 20 <= len(w) <= 30, "cash_0_25pct": 0 <= 1 - total <= 0.25,
+                       "2330_le_25pct": w.get("2330", 0) <= 0.25,
+                       "others_le_10pct": all(v <= 0.10 for k, v in w.items() if k != "2330")}}
+    files = sorted((ROOT / settings()["paths"]["dplan_dir"]).glob(f"D-Plan_{settings()['team_id']}_*.json"))
+    if files:
+        f = files[-1]
+        plan = json.loads(f.read_text())
+        dec = plan.get("decisions") or []
+        tw = {d["ticker"]: float(d["target_weight"]) for d in dec if d.get("target_weight") is not None}
+        out["latest_dplan"] = {
+            "file": f.name, "trade_date": plan.get("trade_date"),
+            "is_next_trade_date": plan.get("trade_date") == next_trade_date(ctx.as_of),
+            "n_decisions": len(dec), "n_no_trade": len(plan.get("no_trade_decisions") or []),
+            "orders": {side: sum(o["side"] == side for o in plan.get("orders") or []) for side in ("BUY", "SELL")},
+            "decision_target_weight_sum": round(sum(tw.values()), 4),
+            "posture": plan.get("market_view", {}).get("posture")}
+    return out or {"note": "no portfolio or D-Plan yet"}
 
 
 class ListArtifactsArgs(BaseModel):

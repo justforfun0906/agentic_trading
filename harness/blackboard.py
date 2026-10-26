@@ -111,10 +111,13 @@ class Blackboard:
         return self._exec("INSERT INTO messages(run_id, sender, recipient, subject, body, created_at) "
                           "VALUES (?,?,?,?,?,?)", (run_id, sender, recipient, subject, body, iso()))
 
-    def inbox(self, agent: str, mark_read: bool = True, limit: int = 20) -> list[dict]:
+    def inbox(self, agent: str, mark_read: bool = True, limit: int = 20, run_id: int | None = None) -> list[dict]:
+        """Unread direct messages, plus broadcasts from this run only: a broadcast is never marked read, so an old
+        one (e.g. a past run's 'DB locked') would otherwise reach every later run as if it were current."""
         rows = self._all("SELECT id, sender, recipient, subject, body, created_at FROM messages "
-                         "WHERE recipient IN (?, 'all') AND sender != ? AND read_at IS NULL ORDER BY id LIMIT ?",
-                         (agent, agent, limit))
+                         "WHERE (recipient = ? OR (recipient = 'all' AND run_id IS ?)) AND sender != ? "
+                         "AND read_at IS NULL ORDER BY id LIMIT ?",
+                         (agent, run_id, agent, limit))
         if mark_read and rows:
             ids = [r["id"] for r in rows if r["recipient"] == agent]
             if ids:

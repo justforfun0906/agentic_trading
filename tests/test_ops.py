@@ -71,3 +71,14 @@ def test_projected_book_from_starting_account(tmp_path, monkeypatch):
     assert abs(book.cash - (1e9 - 1e6 * 1.001425)) < 1e-3 and abs(book.nav - (book.cash + 1e6)) < 1e-3
     assert "starting book" in note and "2026-10-26" in note
     assert dplan_build.projected_book(Sdk(), "2026-10-26") is None   # first day: nothing to project
+
+
+def test_broadcasts_stay_in_their_run(tmp_path):
+    from harness.blackboard import Blackboard
+    bb = Blackboard(tmp_path / "bb.sqlite")
+    old, new = bb.start_run("day0", "2026-10-25T21:15:00+08:00", "t"), bb.start_run("day0", "2026-10-26T21:15:00+08:00", "t")
+    bb.post_message(old, "quant", "all", "DB locked", "x")
+    bb.post_message(old, "quant", "trader", "direct", "y")
+    assert [m["subject"] for m in bb.inbox("director", run_id=new)] == []
+    assert [m["subject"] for m in bb.inbox("trader", run_id=new)] == ["direct"]
+    assert [m["subject"] for m in bb.inbox("director", run_id=old)] == ["DB locked"]

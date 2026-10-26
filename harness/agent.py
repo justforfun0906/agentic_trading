@@ -113,7 +113,7 @@ class Harness:
         user = f"## 任務\n{task}\n"
         if context:
             user += f"\n## 背景資料\n```json\n{json.dumps(context, ensure_ascii=False, default=str)[:20000]}\n```\n"
-        inbox = self.bb.inbox(name)
+        inbox = self.bb.inbox(name, run_id=run_id)
         if inbox:
             user += "\n## 同事留言\n" + "\n".join(f"- [{m['sender']}] {m['subject']}: {m['body']}" for m in inbox)
         messages = [{"role": "system", "content": self.system_prompt(spec, as_of, schema_name)},
