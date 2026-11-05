@@ -19,3 +19,4 @@ pytest>=8.0
 discord.py==2.7.1
 jsonschema==4.25.1       # D-Plan schema validation
 openpyxl==3.1.5          # Bloomberg Excel template / import
+matplotlib==3.11.2        # !dashboard PNG

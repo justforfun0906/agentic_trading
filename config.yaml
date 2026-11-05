@@ -56,17 +56,16 @@ fund:
   theme: 以趨勢與動能訊號，在台灣AI供應鏈各次產業間動態輪動，並以紀律化風控控制回檔
   philosophy: >-
     台灣是全球AI硬體供應鏈的核心，從晶圓代工、先進封裝、IC設計，到伺服器、散熱電源、PCB材料與高速傳輸，
-    皆受惠於雲端與AI資本支出的長期成長。然而各環節景氣與資金輪動快速，單押單一族群風險偏高。本ETF由AI
-    Agent每日整合價量趨勢、法人籌碼、月營收、機構研究報告與國際產業訊息，辨識動能最強的次產業與個股並動態
-    調整權重；同時以趨勢濾網、波動度加權、次產業集中度上限，並於市場轉弱時提高現金與金融電信等防禦部位，
-    追求優於大盤之報酬並控制回檔幅度。
+    皆受惠於雲端與AI資本支出的長期成長。然而各環節景氣與資金輪動快速，分散持有只會貼近大盤。本ETF由AI
+    Agent每日整合價量趨勢、法人籌碼、月營收、機構研究報告與國際產業訊息，辨識動能最強的次產業與個股，判斷明確後
+    集中押注單一族群；市場轉弱時則轉向與科技股反向的電信民生、金融等防禦族群並提高現金，追求明顯優於大盤之報酬。
   guidance:                 # soft targets for agents; hard limits are enforced in code (Compliance)
-    ai_sleeves_min: 0.60
-    holdings_target: [23, 27]
-    cash_plan: [0.03, 0.20]
-    name_cap: 0.08
-    tsmc_cap: 0.22
-    segment_cap: 0.30
+    focus_min: 0.60         # the Director's focus segments (1–2) carry at least this much of NAV
+    filler_cap: 0.015       # every other name: a small lot that only fills the 20-name minimum
+    holdings_target: [20, 24]
+    cash_plan: [0.04, 0.22]
+    name_cap: 0.095
+    tsmc_cap: 0.245
 
 screen:                     # uptrend screen (harness/screen.py): decides who gets Bull/Bear reports. 0 tokens.
   ma_fast: 5                # uptrend = MA5 > MA20 > MA50 (bullish alignment)
@@ -84,3 +83,10 @@ licensing:                  # data whose terms are unconfirmed stays out of agen
 
 ops:
   prelim_start: "2026-10-26"   # D-Plans before this are dry runs: never used to project the book
+
+site:                          # public dashboard on GitHub Pages (harness/fundsite.py, cron `ops site`)
+  repo: justforfun0906.github.io   # local clone of the Pages repo, relative to the project root
+  subdir: fund                 # served at https://justforfun0906.github.io/fund/
+  push: true
+  reveal_pending: false        # tomorrow's orders stay private until the session opens
+  fund_name: 主動AI供應鏈動能輪動

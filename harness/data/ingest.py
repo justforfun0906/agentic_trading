@@ -70,6 +70,7 @@ def ingest_file(p: Path, *, kind: str, title: str, publisher: str, tickers: list
     if p.suffix.lower() in {".pdf", ".docx", ".pptx", ".html", ".htm"}:
         text = clean_markdown(text)
         p.with_suffix(".md").write_text(text)      # readable copy next to the original
+    if meta:
         kind, tickers = meta["doc_type"], meta.get("tickers", [])
         title = meta.get("title", title)
         published_at = published_at or meta.get("published")

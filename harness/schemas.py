@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+import yaml
 from pydantic import BaseModel, Field, model_validator
+
+from .config import path, settings
 
 Evidence = list[int]
 Range = tuple[float, float]
@@ -30,20 +33,43 @@ class DefensivePlan(BaseModel):
 
 
 class DataGap(BaseModel):
-    what: str = Field(description="Exact data to obtain: source, title or dataset, period, format")
+    what: str = Field(description="ENGLISH prompt for Bloomberg's built-in AI agent, pasted verbatim: Bloomberg "
+                                  "tickers (e.g. '2330 TT Equity'), exact fields or facts, periods, table layout")
     why: str = Field(description="Which judgement it would change")
     tickers: list[str] = Field(default_factory=list)
 
 
 DATA_GAPS = Field(default_factory=list, description=(
     "Missing data that would change your conclusion and that no tool provides (e.g. a broker's EPS estimate, an "
-    "earnings-call transcript, product prices). Each entry becomes a request to the team on Discord; the data "
+    "earnings-call summary). Industry price quotes (TrendForce etc.) are not obtainable: never list them. Each entry becomes a prompt the team pastes into Bloomberg's AI agent; the answer "
     "shows up in later runs. Empty when nothing important is missing. At most 2, the most important."))
+
+
+class FocusBet(BaseModel):
+    mode: Literal["offense", "defense"] = Field(description="offense: one AI group; defense: the group moving against tech")
+    segments: list[str] = Field(min_length=1, max_length=2, description="The 1–2 segments carrying the bet")
+    weight_range: Range
+    thesis: str = Field(description="Why this group now, with evidence")
+    exit_triggers: list[str] = Field(min_length=1, description="Observable conditions that end this bet")
+
+    @model_validator(mode="after")
+    def _segments(self):
+        cfg = settings()["screen"]
+        known = yaml.safe_load(path("segments").read_text())
+        ok = (cfg["defensive_segments"] if self.mode == "defense" else
+              [s for s in known if s not in cfg["ai_segments_exclude"]])
+        if bad := [s for s in self.segments if s not in ok]:
+            raise ValueError(f"{self.mode} focus must use segments from {ok}; got {bad}")
+        _check_range(self.weight_range, "focus.weight_range")
+        if self.weight_range[0] < 0.60:
+            raise ValueError("focus.weight_range minimum must be ≥ 0.60: the bet is the portfolio")
+        return self
 
 
 class DirectionReport(BaseModel):
     regime: Literal["risk_on", "neutral", "risk_off"]
     stance: Literal["aggressive", "neutral", "defensive"]
+    focus: FocusBet
     macro_summary: str
     rotation_summary: str = Field(description="Which AI-supply-chain segments lead/lag and why")
     core: SleevePlan
@@ -59,8 +85,6 @@ class DirectionReport(BaseModel):
         for name, r in (("core", self.core.weight_range), ("satellite", self.satellite.weight_range),
                         ("defensive", self.defensive.weight_range), ("cash_range", self.cash_range)):
             _check_range(r, name)
-        if self.core.weight_range[0] + self.satellite.weight_range[0] < 0.6:
-            raise ValueError("core + satellite minimums must be ≥ 0.60 (theme consistency floor)")
         return self
 
 

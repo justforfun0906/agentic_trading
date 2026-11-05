@@ -3,7 +3,7 @@
 
 步驟：
 1. 讀每檔持股的 thesis（kind=thesis key=代號），逐一檢查 monitors：rule 類用指定的工具檢查；text 類用 `search_docs` 查最近的新聞與報告。
-2. 檢查市場層級：方向報告（kind=direction_report key=current）的 change_triggers 是否被觸發。
+2. 檢查市場層級：方向報告（kind=direction_report key=current）的 change_triggers 是否被觸發。用 `market_sentiment` 看大盤融資與選擇權：融資急減後止穩、P/C 未平倉比從低檔回升、隱含波動率從高檔回落等反彈訊號，若在防守期間出現，可能代表該切回 AI 族群，要標成 scope=market 的項目。
 3. 分級：
    - none：沒有新資訊或與 thesis 一致。
    - minor：值得記錄但不影響持有理由。
@@ -12,4 +12,6 @@
 
 每個 item 寫清楚原因、觸發了哪個 monitor 與 evidence。
 
-text 類 monitor 若需要的新聞、公告或報告在 `search_docs` 查不到，用 `request_human_data` 請團隊補（共同規則 4），這次先依現有資料分級，並在該 item 註明資料缺口。
+text 類 monitor 若需要的新聞、公告或報告在 `search_docs` 查不到，用 `request_human_data` 寫英文 prompt 問 Bloomberg AI Agent（共同規則 4），這次先依現有資料分級，並在該 item 註明資料缺口。
+
+本基金集中押注單一族群（`read_artifact` kind=direction_report key=current 的 `focus`）。主力族群的 `exit_triggers` 成立，或大盤、科技股出現足以改變押注方向的變化時，開一個 scope=market、level=major 的項目；程式會請主管重新判斷方向。

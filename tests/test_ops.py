@@ -82,3 +82,21 @@ def test_broadcasts_stay_in_their_run(tmp_path):
     assert [m["subject"] for m in bb.inbox("director", run_id=new)] == []
     assert [m["subject"] for m in bb.inbox("trader", run_id=new)] == ["direct"]
     assert [m["subject"] for m in bb.inbox("director", run_id=old)] == ["DB locked"]
+
+
+def test_remind_submit_at_midnight(monkeypatch, tmp_path):
+    from datetime import datetime
+    from harness import ops
+    sent = []
+    monkeypatch.setattr(ops, "notice", lambda text, mention=False: sent.append((text, mention)))
+    monkeypatch.setattr(ops, "ops_record", lambda td: {"run_a": {"summary": "不交易，0 筆委託\n原因"}})
+    plan = tmp_path / "D-Plan_X_2026-11-06.json"
+    monkeypatch.setattr(ops, "dplan_path", lambda td: plan)
+    ops.job_remind_submit(datetime.fromisoformat("2026-11-06T00:00:00+08:00"))
+    assert sent and "還沒產生" in sent[-1][0] and sent[-1][1]
+    plan.write_text("{}")
+    ops.job_remind_submit(datetime.fromisoformat("2026-11-06T00:00:00+08:00"))
+    assert plan.name in sent[-1][0] and "不交易" in sent[-1][0]
+    n = len(sent)
+    ops.job_remind_submit(datetime.fromisoformat("2026-11-07T00:00:00+08:00"))   # Saturday: no trade date
+    assert len(sent) == n

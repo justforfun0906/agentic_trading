@@ -33,7 +33,7 @@ signal sources (PLAN §5) and the infrastructure (PLAN §5b, with Discord instea
    Trader ── portfolio + theses ───────────────────┤               │
    Sentinel ── change classification (daily) ──────┘               │
    Compliance (code) ── checks / orders / D-Plan ──► out/D-Plan_*.json
-   Concierge (Discord) ── read-only summaries, data requests to the user ──► Discord
+   Concierge (Discord) ── read-only summaries, Bloomberg-agent prompts ──► Discord
 ```
 
 ## 3. Agents
@@ -47,7 +47,7 @@ signal sources (PLAN §5) and the infrastructure (PLAN §5b, with Discord instea
 | **Trader** 交易員 | strongest | everything read-only, ask Quant, read Bull/Bear | Target portfolio (ticker, sleeve, weight) + a **thesis** per holding | yes (`create_tool` / `run_python`) |
 | **Sentinel** | light (qwen-turbo class) + rules | new data deltas, theses, rule checks | Per holding/candidate: `none / minor / major` + reason + which thesis item triggered | yes (`create_tool` / `run_python`) |
 | **Compliance** | **code, not an LLM** | DataPack, prices, rules | Pass/fail with reasons → back to Trader; orders; D-Plan; validator | — |
-| **Concierge** | mid | blackboard read-only, Discord | Answers user questions; forwards agents' data requests | no |
+| **Concierge** | mid | blackboard read-only, Discord | Answers user questions; forwards agents' data requests (English prompts for Bloomberg's AI agent) | no |
 
 Every agent runs the same loop: system prompt + task → it may call tools any number of times (up to a budget) →
 it returns a structured output (pydantic schema). Agents talk to each other through blackboard tools:

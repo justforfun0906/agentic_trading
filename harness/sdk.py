@@ -116,6 +116,11 @@ class SDK:
         dataset: inst (三大法人買賣超, shares: foreign_net/trust_net/dealer_net/total_net), valuation (per/pbr/
         dividend_yield), revenue (monthly; date = first day of the month: revenue in NT$, and from MOPS yoy_pct/
         mom_pct/ytd_yoy_pct), tx_day / tx_night (TAIEX futures near month; tx_night dated by the morning it ends),
+        margin (融資融券 per stock, lots: margin_buy/margin_sell/margin_prev/margin_bal/margin_limit/short_sell/
+        short_prev/short_bal/offset), margin_mkt (symbols TWSE/TPEX: margin_bal_lots, margin_bal_value NT$,
+        short_bal_lots), txo (symbol TXO: pcr_oi, pcr_vol, call/put_oi, call/put_vol, near_expiry, near_dte,
+        call_wall, put_wall, max_pain, atm_strike, synthetic_fwd, atm_straddle, implied_move_pct, iv_atm_pct),
+        txo_inst (symbol TXO: {foreign,dealer,trust}_{call,put}_oi_net / _oi_net_amt NT$ / _trade_net),
         consensus / us_capex (Bloomberg uploads), estimates (CMoney uploads: field = metric:period:broker);
         vendor rows only when config licensing.<vendor>_to_llm is true."""
         sql = "SELECT symbol, date, field, value, source FROM stock_daily WHERE dataset = ? AND avail_at <= ? "

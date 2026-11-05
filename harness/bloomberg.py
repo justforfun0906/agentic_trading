@@ -1,7 +1,8 @@
-"""Bloomberg via Excel, for a human with a Terminal: we build a workbook of BDP/BDH formulas, they open it in Excel
-with the Bloomberg add-in, let it calculate, save, and upload it (Discord `!upload`); the importer reads the
-results Excel stores with each formula. `import_workbook` stores
-the numbers as dataset 'consensus' / 'us_capex' (source bloomberg).
+"""Bloomberg, for a human with a Terminal. (1) Prompts for Bloomberg's built-in AI agent (`agent_prompts`): every
+agent data request is an English prompt the team pastes there, returning the answer with `!provide`.
+(2) Excel: we build a workbook of BDP/BDH formulas, they open it in Excel with the Bloomberg add-in, let it
+calculate, save, and upload it (Discord `!upload`); the importer reads the results Excel stores with each formula.
+`import_workbook` stores the numbers as dataset 'consensus' / 'us_capex' (source bloomberg).
 
 Bloomberg's terms usually forbid moving data into other systems, so agents only see these rows when
 config `licensing.bloomberg_to_llm` is true (sdk.series filters them out otherwise).
@@ -11,6 +12,8 @@ TOT_SELL_REC, BEST_PE_RATIO, BEST_CAPEX, BEST_SALES, EXPECTED_REPORT_DT, overrid
 """
 from __future__ import annotations
 
+import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -183,3 +186,88 @@ def import_workbook(path: Path, uploaded_at: datetime | None = None) -> dict:
     finally:
         mdb.conn.close()
     return report
+
+
+# --- prompts for Bloomberg's built-in AI agent ----------------------------------------------------------------
+# Agents' data requests are written as English prompts. The team pastes them into Bloomberg's AI agent and returns
+# the answer with `!provide <ids>`; nobody searches for documents by hand any more.
+ESTIMATES = re.compile(r"EPS|consensus|estimate|target price|rating|recommendation", re.I)
+NOT_ESTIMATES = re.compile(r"transcript|earnings call|conference call|guidance|customer|supplier|net interest margin|"
+                           r"NIM|loan|insurance|store|competitor|peer", re.I)
+ESTIMATE_TICKERS_PER_PROMPT = 12
+OTHER_QUESTIONS_PER_PROMPT = 3
+
+PREAMBLE = ("I run a long-only, Taiwan-listed equity fund. Please answer from Bloomberg data only. For every number, "
+            "state the Bloomberg source (field, function or document) and its as-of date. Put numbers in tables. "
+            "If Bloomberg has no data for an item, write \"n/a\"; do not estimate or fill gaps from memory.")
+ESTIMATE_QUESTION = (
+    "Analyst consensus and revisions for each of these securities: {tickers}.\n"
+    "One row per security with: BEST_EPS for FY1 and FY2 (current, 4, 13 and 26 weeks ago); BEST_SALES FY1 and "
+    "FY2 (current); BEST_TARGET_PRICE (current and 4 weeks ago); BEST_ANALYST_RATING; number of Buy / Hold / Sell "
+    "recommendations; BEST_PE_RATIO; next EXPECTED_REPORT_DT. Below the table, list any broker rating or target-price "
+    "change in the last 30 days (broker, date, old -> new).")
+
+
+def bbg_ticker(code: str) -> str:
+    return f"{code} TT Equity"
+
+
+def _tickers(r: dict) -> list[str]:
+    t = r.get("tickers")
+    return json.loads(t) if isinstance(t, str) else list(t or [])
+
+
+def _prompt(r: dict) -> str:
+    return (r.get("prompt_en") or r.get("what") or "").strip()
+
+
+def is_estimates(r: dict) -> bool:
+    p = _prompt(r)
+    return bool(ESTIMATES.search(p)) and not NOT_ESTIMATES.search(p) and bool(_tickers(r))
+
+
+def agent_prompts(rows: list[dict], as_of: str | None = None) -> list[dict]:
+    """Open requests → as few self-contained English prompts as possible: every consensus/estimate request becomes
+    one standard table question per batch of tickers; the rest are grouped a few questions per prompt.
+    Returns [{"ids": [...], "tickers": [...], "text": str}] in request order."""
+    as_of = as_of or datetime.now(TPE).strftime("%Y-%m-%d")
+    est = [r for r in rows if is_estimates(r)]
+    other = [r for r in rows if r not in est]
+    out = []
+    by_ticker: dict[str, list[int]] = {}
+    for r in est:
+        for t in _tickers(r):
+            by_ticker.setdefault(t, []).append(r["id"])
+    codes = list(by_ticker)
+    for i in range(0, len(codes), ESTIMATE_TICKERS_PER_PROMPT):
+        batch = codes[i:i + ESTIMATE_TICKERS_PER_PROMPT]
+        ids = sorted({x for t in batch for x in by_ticker[t]})
+        q = ESTIMATE_QUESTION.format(tickers=", ".join(map(bbg_ticker, batch)))
+        out.append({"ids": ids, "tickers": batch, "text": _compose(ids, [q], as_of)})
+    seen: dict[str, dict] = {}
+    for r in other:                      # identical prompts (same text) are asked once
+        key = re.sub(r"\W+", " ", _prompt(r).lower()).strip()
+        if key in seen:
+            seen[key]["ids"].append(r["id"])
+            seen[key]["tickers"] += [t for t in _tickers(r) if t not in seen[key]["tickers"]]
+        else:
+            seen[key] = {"ids": [r["id"]], "tickers": _tickers(r), "prompt": _prompt(r)}
+    items = list(seen.values())
+    for i in range(0, len(items), OTHER_QUESTIONS_PER_PROMPT):
+        grp = items[i:i + OTHER_QUESTIONS_PER_PROMPT]
+        qs = []
+        for g in grp:
+            q = g["prompt"]
+            missing = [t for t in g["tickers"] if bbg_ticker(t) not in q]
+            if missing:
+                q += f"\n(Securities: {', '.join(map(bbg_ticker, missing))})"
+            qs.append(q)
+        ids = sorted(x for g in grp for x in g["ids"])
+        out.append({"ids": ids, "tickers": [t for g in grp for t in g["tickers"]], "text": _compose(ids, qs, as_of)})
+    return out
+
+
+def _compose(ids: list[int], questions: list[str], as_of: str) -> str:
+    head = f"[Request {', '.join(f'#{i}' for i in ids)} | as of {as_of}]"
+    body = "\n\n".join(f"{k}. {q}" for k, q in enumerate(questions, 1)) if len(questions) > 1 else questions[0]
+    return f"{head}\n{PREAMBLE}\n\n{body}\n\nStart your answer with the line \"{head}\"."

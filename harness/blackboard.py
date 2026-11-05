@@ -5,12 +5,26 @@ Everything agents say or do lands here. It is the audit trail for the D-Plan and
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from datetime import timedelta
+from difflib import SequenceMatcher
 from typing import Any
 
 from .config import iso, now_tpe, path
+
+REQUEST_MEMORY_DAYS = 30
+UNAVAILABLE = re.compile(r"報價|合約價|現貨價|TrendForce|DRAMeXchange|Prismark|集邦|contract price|spot price|"
+                         r"price quote", re.I)   # no source on the team
+REQUEST_TOPICS = {"estimates": r"EPS|consensus|共識|預估|目標價|評等|target price|rating|estimate",
+                  "call": r"法說|逐字稿|transcript|earnings call|conference call|investor conference|guidance",
+                  "filing": r"財報|季報|年報|quarterly report|annual report|financial statement",
+                  "customers": r"客戶|訂單|供應鏈|customer|supplier|supply chain|SPLC|order"}
+
+
+def _topics(what: str) -> set[str]:
+    return {k for k, rx in REQUEST_TOPICS.items() if re.search(rx, what, re.I)}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -49,7 +63,7 @@ class Blackboard:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(human_requests)")}
-        for c in ("note", "fulfilled_at"):    # added after the table existed
+        for c in ("note", "fulfilled_at", "prompt_en"):    # added after the table existed
             if c not in cols:
                 self.conn.execute(f"ALTER TABLE human_requests ADD COLUMN {c} TEXT")
         self.lock = threading.Lock()
@@ -152,17 +166,30 @@ class Blackboard:
 
     # --- human data requests ----------------------------------------------------------------------------
     def add_human_request(self, run_id, agent, what, why, tickers) -> int:
-        return self._exec("INSERT INTO human_requests(run_id, agent, what, why, tickers, created_at) "
-                          "VALUES (?,?,?,?,?,?)", (run_id, agent, what, why, _j(tickers or []), iso()))
+        """`what` is the English prompt for Bloomberg's built-in AI agent; the team pastes it there and returns
+        the answer with `!provide`. It is also kept as `prompt_en` (older rows got theirs translated later)."""
+        return self._exec("INSERT INTO human_requests(run_id, agent, what, why, tickers, created_at, prompt_en) "
+                          "VALUES (?,?,?,?,?,?,?)", (run_id, agent, what, why, _j(tickers or []), iso(), what))
 
     def request_data(self, run_id, agent, what, why, tickers, per_run_cap: int = 6) -> tuple[int | None, str]:
-        """add_human_request with the checks agents need: a near-duplicate of a pending request (parallel Bull/Bear
-        runs ask for the same thing) returns that one; a run asks for at most `per_run_cap`."""
-        from difflib import SequenceMatcher
+        """add_human_request with the checks agents need. Refused: industry price quotes (the team has no source).
+        Against every request of the last REQUEST_MEMORY_DAYS, answered or not: the same kind of data for the same
+        stocks is a repeat (stocks already covered are dropped, and it is sent only for the rest), and so is
+        near-identical text. A run asks for at most `per_run_cap`."""
         tickers = list(tickers or [])
-        for r in self._all("SELECT id, agent, what, tickers, status FROM human_requests WHERE status IN ('open', 'notified')"):
-            if set(json.loads(r["tickers"] or "[]")) == set(tickers) and SequenceMatcher(None, r["what"], what).ratio() > 0.6:
-                return r["id"], f"already requested (#{r['id']} by {r['agent']}, {r['status']})"
+        if UNAVAILABLE.search(what):
+            return None, "unavailable: the team cannot obtain price quotes (TrendForce, DRAMeXchange, Prismark, …)"
+        since = (now_tpe() - timedelta(days=REQUEST_MEMORY_DAYS)).isoformat()
+        topics = _topics(what)
+        for r in self._all("SELECT id, agent, what, tickers, status FROM human_requests WHERE created_at >= ? "
+                           "ORDER BY id DESC", (since,)):
+            past = set(json.loads(r["tickers"] or "[]"))
+            overlap = past & set(tickers)
+            near = SequenceMatcher(None, r["what"], what).ratio() > 0.6
+            if (near and (overlap or past == set(tickers))) or (overlap and topics & _topics(r["what"])):
+                tickers = [t for t in tickers if t not in past]
+                if not tickers:
+                    return r["id"], f"already requested (#{r['id']} by {r['agent']}, {r['status']}): {r['what'][:60]}"
         n = self._all("SELECT count(*) AS n FROM human_requests WHERE run_id IS ? AND agent=?", (run_id, agent))[0]["n"]
         if n >= per_run_cap:
             return None, "limit reached for this run"

@@ -78,19 +78,22 @@ async def read_messages(ctx: ToolContext, a: NoArgs):
 
 
 class HumanDataArgs(BaseModel):
-    what: str = Field(description="Exactly which data/report is needed (publisher, title, period)")
+    what: str = Field(description="An ENGLISH, self-contained prompt for Bloomberg's built-in AI agent: Bloomberg "
+                                  "tickers (e.g. '2330 TT Equity'), the exact fields or facts, periods, comparison "
+                                  "points and the table layout you want back. It is pasted verbatim.")
     why: str = Field(description="What decision it informs")
-    tickers: list[str] = Field(default_factory=list)
+    tickers: list[str] = Field(default_factory=list, description="TW codes the prompt is about")
 
 
-@core_tool("request_human_data", "Ask the human operator (via Discord) to obtain supporting DATA you cannot fetch, "
-           "e.g. a specific broker report. Humans only supply data, never opinions. Don't wait for it in this run.",
-           HumanDataArgs)
+@core_tool("request_human_data", "Ask Bloomberg's built-in AI agent for DATA you cannot fetch (consensus estimates, "
+           "ratings, earnings-call and guidance summaries, customers/suppliers, event dates). Write the prompt in "
+           "English; the team pastes it into Bloomberg and returns the answer. Data only, never opinions. Don't "
+           "wait for it in this run.", HumanDataArgs)
 async def request_human_data(ctx: ToolContext, a: HumanDataArgs):
     rid, how = ctx.harness.bb.request_data(ctx.run_id, ctx.agent.name, a.what, a.why, a.tickers)
     if how == "sent":
-        return {"request_id": rid, "status": "sent: the team gets a Discord notice. Don't wait for it; finish this "
-                                             "task with the data you have and note the gap."}
+        return {"request_id": rid, "status": "sent: the team will paste your prompt into Bloomberg's AI agent. Don't "
+                                             "wait for it; finish this task with the data you have and note the gap."}
     return {"request_id": rid, "status": f"{how}: not sent again. Continue with the data you have."}
 
 
@@ -126,7 +129,8 @@ class HumanReqArgs(BaseModel):
     status: Literal["pending", "fulfilled", "all"] = Field("pending", description="pending = not yet answered")
 
 
-@core_tool("list_human_requests", "Data requests colleagues made to the human operator.", HumanReqArgs)
+@core_tool("list_human_requests", "Data requests (Bloomberg prompts) colleagues made, with status and answers.",
+           HumanReqArgs)
 async def list_human_requests(ctx: ToolContext, a: HumanReqArgs):
     from .concierge import pending_requests
     if a.status == "pending":
@@ -261,8 +265,12 @@ async def db_schema(ctx: ToolContext, a: NoArgs):
                       "stock_daily (long: dataset, symbol, date, field, value, avail_at, source): inst = 三大法人 "
                       "net buy in shares (twse/tpex), valuation = per/pbr/dividend_yield (twse/tpex latest, finmind "
                       "history), revenue = monthly revenue (date = month start; mops latest with yoy/mom, finmind "
-                      "history), tx_day / tx_night = TAIEX futures near month (taifex). Use get_series / "
-                      "stock_signals or sdk.series(...).",
+                      "history), tx_day / tx_night = TAIEX futures near month (taifex), margin = 融資融券 per stock in "
+                      "lots (margin_bal/margin_limit/short_bal…, twse/tpex), margin_mkt = market 融資餘額 (symbols "
+                      "TWSE/TPEX, margin_bal_value in NT$), txo = 臺指選擇權 stats (symbol TXO: pcr_oi, pcr_vol, "
+                      "iv_atm_pct, call_wall, put_wall, max_pain, synthetic_fwd), txo_inst = institutions' TXO "
+                      "call/put net OI (foreign_call_oi_net_amt…). Use get_series / stock_signals / "
+                      "market_sentiment or sdk.series(...).",
                       "etf_holdings: the 30 active ETFs' full holdings (moneydj, latest day only). Use "
                       "active_etf_holdings / active_share or sdk.etf_holdings()."]}
 
@@ -308,17 +316,21 @@ async def get_bars(ctx: ToolContext, a: BarsArgs):
 
 
 class SeriesArgs(BaseModel):
-    dataset: Literal["inst", "valuation", "revenue", "tx_day", "tx_night", "consensus", "us_capex", "estimates"] = Field(
+    dataset: Literal["inst", "valuation", "revenue", "tx_day", "tx_night", "margin", "margin_mkt", "txo", "txo_inst",
+                     "consensus", "us_capex", "estimates"] = Field(
         description="inst = 三大法人買賣超 (shares); valuation = PER/PBR/yield; revenue = monthly revenue; "
-                    "tx_day / tx_night = TAIEX futures near month, regular / night session; consensus / us_capex = "
-                    "analyst estimates (Bloomberg, only if licensed)")
-    symbols: list[str] = Field(default_factory=list, description="TW codes; ['TX'] for futures; empty = all")
+                    "tx_day / tx_night = TAIEX futures near month, regular / night session; margin = 融資融券 per "
+                    "stock (lots); margin_mkt = market 融資餘額 (TWSE/TPEX); txo = TAIEX options stats (put/call "
+                    "ratios, implied vol, OI walls, max pain); txo_inst = institutions' TAIEX options net OI; "
+                    "consensus / us_capex = analyst estimates (Bloomberg, only if licensed)")
+    symbols: list[str] = Field(default_factory=list, description="TW codes; ['TX'] futures; ['TXO'] options; "
+                                                                 "['TWSE','TPEX'] for margin_mkt; empty = all")
     fields: list[str] = Field(default_factory=list, description="e.g. ['foreign_net'], ['per'], ['revenue']")
     last_n_dates: int = Field(20, le=500)
 
 
 @core_tool("get_series", "Daily per-stock datasets (institutional flows, valuation, monthly revenue, TAIEX futures "
-           "day/night). Wide table: one row per date and symbol.", SeriesArgs)
+           "day/night, 融資融券, TAIEX options). Wide table: one row per date and symbol.", SeriesArgs)
 async def get_series(ctx: ToolContext, a: SeriesArgs):
     df = await asyncio.to_thread(_sdk(ctx).series, a.dataset, a.symbols or None, a.fields or None)
     if df.empty:
@@ -335,12 +347,31 @@ class SignalsArgs(BaseModel):
 
 
 @core_tool("stock_signals", "Chips, valuation and revenue snapshot per stock: foreign/trust/total net buy over 5 and "
-           "20 days (lots), foreign buy days in 10, PER/PBR/yield and PER percentile over 1y, latest monthly revenue "
+           "20 days (lots), foreign buy days in 10, 融資餘額 with 5/20-day change, 融資使用率 and 券資比, PER/PBR/yield and PER percentile over 1y, latest monthly revenue "
            "with YoY/MoM and 3-month average YoY, and how many active ETFs hold it.", SignalsArgs)
 async def stock_signals(ctx: ToolContext, a: SignalsArgs):
     from .signals import snapshot
     df = await asyncio.to_thread(snapshot, _sdk(ctx), a.symbols)
     return ToolOutput(_df(df, 150), [{"kind": "signals", "symbols": a.symbols}])
+
+
+class SentimentArgs(BaseModel):
+    lookback_days: int = Field(120, ge=20, le=400, description="Trading days of history for averages and percentiles")
+
+
+@core_tool("market_sentiment", "Market-wide rebound / washout gauges: TWSE+TPEx 融資餘額 (NT$ 億) with 1/5/20-day "
+           "change next to the TAIEX move, 券資比; TAIEX options (TXO) put/call ratios by OI and volume, ATM implied "
+           "vol (≈ 台指VIX) with averages and percentiles, call/put OI walls and max pain vs the forward, and "
+           "foreign/dealer net OI in calls and puts. Includes a short guide to common readings.", SentimentArgs)
+async def market_sentiment(ctx: ToolContext, a: SentimentArgs):
+    from .signals import market_sentiment as ms
+    out = await asyncio.to_thread(ms, _sdk(ctx), a.lookback_days)
+    if not any(k in out for k in ("margin", "options", "options_institutional")):
+        raise LookupError("no margin or options data stored yet (python -m harness.fetch sentiment-backfill)")
+    return ToolOutput(out, [{"kind": "series", "dataset": d, "sources": ["twse", "tpex", "taifex"],
+                             "last": (out.get(k) or {}).get("date")}
+                            for d, k in (("margin_mkt", "margin"), ("txo", "options"), ("txo_inst", "options_institutional"))
+                            if k in out])
 
 
 class EtfArgs(BaseModel):

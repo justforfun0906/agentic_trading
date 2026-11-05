@@ -11,7 +11,8 @@ from statistics import median
 
 import pandas as pd
 
-from .fetch import FINMIND, TAIFEX_REPORT, TPEX_ALL, TPEX_INST, TPEX_PE, TPEX_REV, TWSE_ALL, TWSE_PE, TWSE_REV, TWSE_T86
+from .fetch import (FINMIND, TAIFEX_OPT_DL, TAIFEX_OPT_INST_DL, TAIFEX_REPORT, TPEX_ALL, TPEX_MARGIN, TWSE_MARGIN,
+                     TPEX_INST, TPEX_PE, TPEX_REV, TWSE_ALL, TWSE_PE, TWSE_REV, TWSE_T86)
 from .sdk import SDK
 
 US_SOURCES = {"^SOX": "費城半導體指數", "^NDX": "那斯達克100", "^GSPC": "S&P 500", "^VIX": "VIX 波動率指數",
@@ -81,9 +82,14 @@ class FactBook:
             ("valuation", "tpex"): (TPEX_PE, "TPEx 上櫃股票本益比、殖利率及股價淨值比", "tpex"),
             ("revenue", "twse"): (TWSE_REV, "公開資訊觀測站 上市公司每月營業收入彙總表", "mops"),
             ("revenue", "tpex"): (TPEX_REV, "公開資訊觀測站 上櫃公司每月營業收入彙總表", "mops"),
+            ("margin", "twse"): (TWSE_MARGIN, "TWSE 融資融券餘額（MI_MARGN）", "twse"),
+            ("margin", "tpex"): (TPEX_MARGIN, "TPEx 上櫃股票融資融券餘額", "tpex"),
+            ("txo", "taifex"): (TAIFEX_OPT_DL, "TAIFEX 臺指選擇權每日交易行情（P/C 比、未平倉、結算價）", "taifex"),
+            ("txo_inst", "taifex"): (TAIFEX_OPT_INST_DL, "TAIFEX 三大法人選擇權買賣權分計（臺指選擇權）", "taifex"),
         }[(kind, market)]
+        hhmm = {"inst": "16:30", "margin": "21:30", "txo": "15:30", "txo_inst": "15:30"}.get(kind, "17:30")
         return self._src(f"{kind}_{market}", authority=auth, url=url, name=name,
-                         content_as_of=f"{str(day)[:10]}T{'16:30' if kind == 'inst' else '17:30'}:00+08:00")
+                         content_as_of=f"{str(day)[:10]}T{hhmm}:00+08:00")
 
     # --- facts ----------------------------------------------------------------------------------------    # --- facts ----------------------------------------------------------------------------------------
     def market(self) -> list[str]:
@@ -135,6 +141,50 @@ class FactBook:
             self.facts[k] = Fact(k, f"{label}（{day:%m/%d} {'結束' if ds == 'tx_night' else '收盤'}）收 {vals['close']:,.0f}，"
                                     f"漲跌 {vals['change']:+,.0f}（{vals['change_pct']:+.2f}%）", vals, [src], "futures")
             keys.append(k)
+        keys += self.sentiment()
+        return keys
+
+    def sentiment(self) -> list[str]:
+        """`mkt:MARGIN` (market 融資餘額) and `mkt:TXO` (TAIEX options positioning), when stored."""
+        from .signals import market_sentiment
+        try:
+            ms = market_sentiment(self.sdk)
+        except Exception:      # optional datasets: never block the fact book
+            return []
+        keys = []
+        m = ms.get("margin")
+        if m and m.get("chg_1d_pct") is not None:
+            vals = {k: float(m[k]) for k in ("margin_bal_e8", "chg_1d_pct", "chg_5d_pct", "chg_20d_pct", "taiex_5d_pct",
+                                             "taiex_20d_pct", "short_margin_ratio_pct") if m.get(k) is not None}
+            text = f"上市櫃融資餘額 {m['date'][5:].replace('-', '/')} 為 {m['margin_bal_e8']:,.0f} 億，單日 {m['chg_1d_pct']:+.2f}%"
+            if "chg_5d_pct" in vals:
+                text += f"、5 日 {vals['chg_5d_pct']:+.2f}%（同期加權指數 {vals.get('taiex_5d_pct', float('nan')):+.2f}%）"
+            if "chg_20d_pct" in vals:
+                text += f"、20 日 {vals['chg_20d_pct']:+.2f}%（同期加權指數 {vals.get('taiex_20d_pct', float('nan')):+.2f}%）"
+            self.facts["mkt:MARGIN"] = Fact("mkt:MARGIN", text, vals, [self.src_dataset("margin", "twse", m["date"]),
+                                                                       self.src_dataset("margin", "tpex", m["date"])],
+                                            "tw_market")
+            keys.append("mkt:MARGIN")
+        o, p = ms.get("options"), ms.get("options_institutional") or {}
+        if o and o.get("pcr_oi") is not None:
+            vals = {k: float(o[k]) for k in ("pcr_oi", "pcr_oi_avg20", "pcr_vol", "iv_atm_pct", "iv_atm_pct_pctile",
+                                             "put_wall", "call_wall", "max_pain", "synthetic_fwd") if o.get(k) is not None}
+            text = f"臺指選擇權 {o['date'][5:].replace('-', '/')}：P/C 未平倉比 {o['pcr_oi']:.1f}%（20 日均 {o.get('pcr_oi_avg20', float('nan')):.1f}%）"
+            if "pcr_vol" in vals:
+                text += f"、P/C 成交量比 {vals['pcr_vol']:.1f}%"
+            if "iv_atm_pct" in vals:
+                text += f"；近月 ATM 隱含波動率約 {vals['iv_atm_pct']:.1f}%"
+            if "put_wall" in vals and "call_wall" in vals:
+                text += f"；賣權最大未平倉 {vals['put_wall']:,.0f}、買權最大未平倉 {vals['call_wall']:,.0f}"
+            srcs = [self.src_dataset("txo", "taifex", o["date"])]
+            for who, label in (("foreign", "外資"),):
+                c, pu = p.get(f"{who}_call_oi_net_e8"), p.get(f"{who}_put_oi_net_e8")
+                if c is not None and pu is not None:
+                    vals[f"{who}_call_oi_net_e8"], vals[f"{who}_put_oi_net_e8"] = float(c), float(pu)
+                    text += f"；{label}買權淨未平倉 {c:+.2f} 億、賣權淨未平倉 {pu:+.2f} 億"
+                    srcs.append(self.src_dataset("txo_inst", "taifex", p["date"]))
+            self.facts["mkt:TXO"] = Fact("mkt:TXO", text, vals, srcs, "futures")
+            keys.append("mkt:TXO")
         return keys
 
     def stocks(self, screen: pd.DataFrame, codes: list[str], signals: pd.DataFrame | None = None) -> list[str]:
@@ -201,6 +251,18 @@ class FactBook:
             parts.append(text)
             month_end = (pd.Timestamp(f"{g.get('revenue_month')}-01") + pd.offsets.MonthEnd(0)).strftime("%Y-%m-%d")
             srcs.append(self.src_dataset("revenue", market, month_end))
+        if pd.notna(g.get("margin_bal_lots")):
+            for f in ("margin_bal_lots", "margin_chg_5d_pct", "margin_chg_20d_pct", "short_margin_ratio_pct"):
+                if pd.notna(g.get(f)):
+                    vals[f] = float(g[f])
+            text = f"融資餘額 {vals['margin_bal_lots']:,.0f} 張"
+            if "margin_chg_5d_pct" in vals:
+                text += f"（5 日 {vals['margin_chg_5d_pct']:+.1f}%"
+                text += f"、20 日 {vals['margin_chg_20d_pct']:+.1f}%）" if "margin_chg_20d_pct" in vals else "）"
+            if "short_margin_ratio_pct" in vals:
+                text += f"、券資比 {vals['short_margin_ratio_pct']:.1f}%"
+            parts.append(text)
+            srcs.append(self.src_dataset("margin", market, str(g.get("margin_date"))))
         if not vals:
             return None
         k = f"chip:{t}"

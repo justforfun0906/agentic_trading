@@ -444,6 +444,190 @@ def taifex_tx(mdb: MarketDB, days: int = 1) -> int:
     return n
 
 
+# --- margin (融資融券) and TAIEX options (rebound / sentiment signals) ------------------------------------------
+TWSE_MARGIN = "https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN"
+TPEX_MARGIN = "https://www.tpex.org.tw/www/zh-tw/margin/balance"
+TAIFEX_OPT_DL = "https://www.taifex.com.tw/cht/3/dlOptDataDown"
+TAIFEX_OPT_INST_DL = "https://www.taifex.com.tw/cht/3/callsAndPutsDateDown"
+MARGIN_AVAIL = timedelta(hours=21, minutes=30)   # TWSE/TPEx publish the day's credit balances in the evening
+OPT_AVAIL = timedelta(hours=15, minutes=30)      # TAIFEX regular-session options report and institutional OI
+
+
+def margin(mdb: MarketDB, days: int = 1) -> int:
+    """融資融券餘額 for the last `days` weekdays: per stock (dataset 'margin', lots) and market totals (dataset
+    'margin_mkt', symbols TWSE / TPEX; balances in lots and NT$). Official TWSE MI_MARGN + TPEx margin balance."""
+    codes = {u["code"]: u["market"] for u in universe()}
+    total = 0
+    for d in _trading_days_back(days):
+        av = pd.Timestamp(d) + MARGIN_AVAIL
+        try:
+            js = _get_json(TWSE_MARGIN, {"date": d.strftime("%Y%m%d"), "selectType": "ALL", "response": "json"})
+            rows, mkt = [], []
+            if js.get("stat") == "OK":
+                for t in js.get("tables", []):
+                    data = t.get("data") or []
+                    if "信用交易統計" in (t.get("title") or ""):
+                        tot = {r[0]: r for r in data}
+                        lots, shorts, amt = (tot.get(k) for k in ("融資(交易單位)", "融券(交易單位)", "融資金額(仟元)"))
+                        if lots and amt:
+                            mkt.append({"symbol": "TWSE", "date": d, "avail_at": av, "margin_bal_lots": _num(lots[5]),
+                                        "margin_prev_lots": _num(lots[4]), "margin_bal_value": (_num(amt[5]) or 0) * 1000,
+                                        "margin_prev_value": (_num(amt[4]) or 0) * 1000,
+                                        "short_bal_lots": _num(shorts[5]) if shorts else None})
+                    elif "彙總" in (t.get("title") or ""):
+                        # 代號 名稱 | 融資 買進 賣出 現金償還 前日餘額 今日餘額 限額 | 融券 買進 賣出 現券償還 前日餘額 今日餘額 限額 | 資券互抵
+                        for r in data:
+                            c = r[0].strip()
+                            if codes.get(c) == "twse" and len(r) >= 15:
+                                rows.append({"symbol": c, "date": d, "avail_at": av, "margin_buy": _num(r[2]),
+                                             "margin_sell": _num(r[3]), "margin_prev": _num(r[5]),
+                                             "margin_bal": _num(r[6]), "margin_limit": _num(r[7]),
+                                             "short_sell": _num(r[9]), "short_prev": _num(r[11]),
+                                             "short_bal": _num(r[12]), "offset": _num(r[14])})
+            n = mdb.upsert_series(_series(rows, "margin", "twse")) + mdb.upsert_series(_series(mkt, "margin_mkt", "twse"))
+            time.sleep(3)
+            js = _get_json(TPEX_MARGIN, {"date": d.strftime("%Y/%m/%d"), "response": "json"})
+            rows, mkt = [], []
+            for t in js.get("tables", []):
+                # 代號 名稱 前資餘額 資買 資賣 現償 資餘額 資屬證金 資使用率 資限額 前券餘額 券賣 券買 券償 券餘額 … 資券相抵
+                for r in t.get("data") or []:
+                    c = r[0].strip()
+                    if codes.get(c) == "tpex" and len(r) >= 19:
+                        rows.append({"symbol": c, "date": d, "avail_at": av, "margin_buy": _num(r[3]),
+                                     "margin_sell": _num(r[4]), "margin_prev": _num(r[2]), "margin_bal": _num(r[6]),
+                                     "margin_limit": _num(r[9]), "short_sell": _num(r[11]), "short_prev": _num(r[10]),
+                                     "short_bal": _num(r[14]), "offset": _num(r[18])})
+                summ = {str(s[1]).strip(): s for s in t.get("summary") or [] if len(s) > 14}
+                lots, amt = summ.get("合計(張)"), summ.get("融資金(仟元)")
+                if rows and lots and amt:
+                    mkt.append({"symbol": "TPEX", "date": d, "avail_at": av, "margin_bal_lots": _num(lots[6]),
+                                "margin_prev_lots": _num(lots[2]), "margin_bal_value": (_num(amt[6]) or 0) * 1000,
+                                "margin_prev_value": (_num(amt[2]) or 0) * 1000, "short_bal_lots": _num(lots[14])})
+            n += mdb.upsert_series(_series(rows, "margin", "tpex")) + mdb.upsert_series(_series(mkt, "margin_mkt", "tpex"))
+            total += n
+            log.info("margin %s: %d rows", d, n)
+        except Exception as e:
+            log.warning("margin %s failed: %s", d, e)
+        time.sleep(3)
+    mdb.log_fetch("twse/tpex", f"{TWSE_MARGIN} + {TPEX_MARGIN}", total, f"融資融券 {days} days")
+    return total
+
+
+def _taifex_csv(url: str, data: dict) -> pd.DataFrame:
+    """TAIFEX download endpoints answer Big5 CSV, or an HTML page with an alert on a bad query."""
+    import io
+    r = requests.post(url, data=data, headers=UA, timeout=120)
+    r.raise_for_status()
+    text = r.content.decode("big5", errors="replace")
+    if text.lstrip().startswith("<"):
+        raise ValueError(f"TAIFEX refused the query {data}")
+    df = pd.read_csv(io.StringIO(text), dtype=str, index_col=False)
+    df.columns = [c.strip() for c in df.columns]
+    return df.dropna(how="all")
+
+
+def _month_chunks(start: date, end: date) -> list[tuple[date, date]]:
+    """TAIFEX downloads accept at most about one month per query."""
+    out, s = [], start
+    while s <= end:
+        e = min((pd.Timestamp(s) + pd.offsets.MonthEnd(0)).date(), end)
+        out.append((s, e))
+        s = e + timedelta(days=1)
+    return out
+
+
+def txo_day_stats(g: pd.DataFrame, day: date) -> dict:
+    """One trading day of TXO: put/call ratios as TAIFEX computes them (volume of both sessions dated `day`, i.e. the
+    night session that ended that morning plus the regular one; OI of contracts still live after `day`), and for the
+    nearest monthly expiry the OI walls, max pain, a synthetic forward (put-call parity at the ATM strike) and an
+    ATM implied-vol proxy, from the regular session."""
+    num = lambda s: pd.to_numeric(s.astype(str).str.replace(",", "").str.strip(), errors="coerce")
+    g = g.assign(k=num(g["履約價"]), vol=num(g["成交量"]).fillna(0), oi=num(g["未沖銷契約數"]).fillna(0),
+                 settle=num(g["結算價"]), cp=g["買賣權"].str.strip(), exp=g["到期月份(週別)"].str.strip(),
+                 exp_day=pd.to_datetime(g["契約到期日"].str.strip(), format="%Y%m%d", errors="coerce"))
+    vol = g.groupby("cp").vol.sum()
+    g = g[(g["交易時段"].str.strip() == "一般") & (g.exp_day > pd.Timestamp(day))]
+    calls, puts = g[g.cp == "買權"], g[g.cp == "賣權"]
+    out = {"call_vol": float(vol.get("買權", 0)), "put_vol": float(vol.get("賣權", 0)), "call_oi": calls.oi.sum(),
+           "put_oi": puts.oi.sum()}
+    out["pcr_vol"] = round(out["put_vol"] / out["call_vol"] * 100, 2) if out["call_vol"] else None
+    out["pcr_oi"] = round(out["put_oi"] / out["call_oi"] * 100, 2) if out["call_oi"] else None
+    monthly = g[g.exp.str.fullmatch(r"\d{6}")]
+    if monthly.empty:
+        return out
+    near = monthly[monthly.exp_day == monthly.exp_day.min()]
+    exp_day = near.exp_day.iloc[0]
+    c = near[near.cp == "買權"].groupby("k").agg(oi=("oi", "sum"), settle=("settle", "first"))
+    p = near[near.cp == "賣權"].groupby("k").agg(oi=("oi", "sum"), settle=("settle", "first"))
+    out.update({"near_expiry": float(exp_day.strftime("%Y%m%d")), "near_dte": float((exp_day - pd.Timestamp(day)).days),
+                "near_call_oi": c.oi.sum(), "near_put_oi": p.oi.sum()})
+    if c.oi.sum() > 0:
+        out["call_wall"] = float(c.oi.idxmax())
+        out["call_wall_oi"] = float(c.oi.max())
+    if p.oi.sum() > 0:
+        out["put_wall"] = float(p.oi.idxmax())
+        out["put_wall_oi"] = float(p.oi.max())
+    ks = sorted(set(c.index) | set(p.index))
+    if ks and c.oi.sum() + p.oi.sum() > 0:
+        coi, poi = c.oi.reindex(ks, fill_value=0), p.oi.reindex(ks, fill_value=0)
+        pain = {s: float(sum(coi[k] * max(0, s - k) + poi[k] * max(0, k - s) for k in ks)) for s in ks}
+        out["max_pain"] = float(min(pain, key=pain.get))
+    both = c[["settle"]].join(p[["settle"]], lsuffix="_c", rsuffix="_p", how="inner").dropna()
+    both = both[(both.settle_c > 0) & (both.settle_p > 0)]
+    if not both.empty:
+        k_atm = (both.settle_c - both.settle_p).abs().idxmin()
+        cs, ps = both.loc[k_atm, "settle_c"], both.loc[k_atm, "settle_p"]
+        fwd = k_atm + cs - ps
+        straddle = cs + ps
+        dte = max(out["near_dte"], 1.0)
+        out.update({"atm_strike": float(k_atm), "synthetic_fwd": round(float(fwd), 1), "atm_straddle": float(straddle),
+                    "implied_move_pct": round(float(straddle / fwd * 100), 2),
+                    # straddle ≈ 0.8·σ·F·√T  →  σ ≈ straddle / (0.7979·F·√T)
+                    "iv_atm_pct": round(float(straddle / (0.7979 * fwd * (dte / 365) ** 0.5) * 100), 2)})
+    return out
+
+
+def txo(mdb: MarketDB, days: int = 2) -> int:
+    """臺指選擇權 (TXO): per-day stats from the TAIFEX daily options report (dataset 'txo', symbol TXO) and
+    the three institutions' call/put positions (dataset 'txo_inst', symbol TXO; OI nets in contracts and NT$)."""
+    end, start = date.today(), date.today() - timedelta(days=int(days * 1.5) + 3)
+    stats, inst = [], []
+    for s, e in _month_chunks(start, end):
+        q = {"queryStartDate": s.strftime("%Y/%m/%d"), "queryEndDate": e.strftime("%Y/%m/%d")}
+        try:
+            df = _taifex_csv(TAIFEX_OPT_DL, {"down_type": "1", "commodity_id": "TXO", "commodity_id2": "", **q})
+            df = df[df["契約"].str.strip() == "TXO"]
+            for d, g in df.groupby(df["交易日期"].str.strip()):
+                day = pd.Timestamp(d).date()
+                stats.append({"symbol": "TXO", "date": day, "avail_at": pd.Timestamp(day) + OPT_AVAIL,
+                              **txo_day_stats(g, day)})
+        except Exception as ex:
+            log.warning("txo %s..%s: %s", s, e, ex)
+        time.sleep(2)
+        try:
+            df = _taifex_csv(TAIFEX_OPT_INST_DL, {"commodityId": "TXO", **q})
+            who = {"外資及陸資": "foreign", "自營商": "dealer", "投信": "trust"}
+            num = lambda x: _num(x) if x is not None else None
+            for d, g in df.groupby(df["日期"].str.strip()):
+                day = pd.Timestamp(d).date()
+                row = {"symbol": "TXO", "date": day, "avail_at": pd.Timestamp(day) + OPT_AVAIL}
+                for _, r in g.iterrows():
+                    w, cp = who.get(str(r["身份別"]).strip()), str(r["買賣權別"]).strip().lower()
+                    if not w or cp not in ("call", "put"):
+                        continue
+                    row[f"{w}_{cp}_oi_net"] = num(r["未平倉口數買賣淨額"])
+                    amt = num(r["未平倉契約金額買賣淨額(千元)"])
+                    row[f"{w}_{cp}_oi_net_amt"] = amt * 1000 if amt is not None else None
+                    row[f"{w}_{cp}_trade_net"] = num(r["交易口數買賣淨額"])
+                inst.append(row)
+        except Exception as ex:
+            log.warning("txo inst %s..%s: %s", s, e, ex)
+        time.sleep(2)
+    n = mdb.upsert_series(_series(stats, "txo", "taifex")) + mdb.upsert_series(_series(inst, "txo_inst", "taifex"))
+    mdb.log_fetch("taifex", f"{TAIFEX_OPT_DL} + {TAIFEX_OPT_INST_DL}", n, f"TXO stats + institutional OI {days} days")
+    return n
+
+
 def active_etfs() -> list[dict]:
     """The organiser's active-ETF list (docs/md/玉山挑戰賽_主動型ETF列表_v1.md)."""
     import re
@@ -612,6 +796,14 @@ def p0_backfill(mdb: MarketDB | None = None):
     log.info("revenue latest: %s", revenue_latest(mdb))
     log.info("TX futures: %s", taifex_tx(mdb, 25))
     log.info("ETF holdings: %s", etf_holdings(mdb))
+    sentiment_backfill(mdb)
+
+
+def sentiment_backfill(mdb: MarketDB | None = None, days: int = 60):
+    """融資融券 and TXO history, for trends and percentiles (about `days` trading days)."""
+    mdb = mdb or db()
+    log.info("margin: %s", margin(mdb, days))
+    log.info("TXO: %s", txo(mdb, days))
 
 
 def backfill(mdb: MarketDB | None = None):
@@ -639,6 +831,7 @@ def daily(mdb: MarketDB | None = None):
     log.info("splits: %s", yf_splits(mdb))
     for name, fn in (("inst", lambda: inst_flows(mdb, 3)), ("valuation", lambda: valuation_latest(mdb)),
                      ("revenue", lambda: revenue_latest(mdb)), ("TX", lambda: taifex_tx(mdb, 2)),
+                     ("TXO", lambda: txo(mdb, 3)), ("margin", lambda: margin(mdb, 3)),
                      ("ETF holdings", lambda: etf_holdings(mdb))):
         try:
             log.info("%s rows: %s", name, fn())
@@ -649,7 +842,8 @@ def daily(mdb: MarketDB | None = None):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["backfill", "daily", "p0-backfill", "annual-reports", "status"])
+    p.add_argument("cmd", choices=["backfill", "daily", "p0-backfill", "sentiment-backfill", "annual-reports",
+                                    "status"])
     a = p.parse_args()
     if a.cmd == "backfill":
         backfill()
@@ -657,6 +851,8 @@ def main():
         daily()
     elif a.cmd == "p0-backfill":
         p0_backfill()
+    elif a.cmd == "sentiment-backfill":
+        sentiment_backfill()
     elif a.cmd == "annual-reports":
         print(annual_reports())
         return

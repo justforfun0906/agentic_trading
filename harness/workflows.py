@@ -6,6 +6,7 @@ import json
 import logging
 from datetime import timedelta
 
+from . import compliance
 from .agent import AgentResult, Harness
 import yaml
 
@@ -123,7 +124,12 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
         port = h.bb.get_artifact("portfolio", "current")
         if port is None:
             raise RuntimeError("no current portfolio; run day0 first")
-        held = [x["ticker"] for x in port["content"]["holdings"]]
+        from . import datapack
+        fixed_port, drift = reconcile(port["content"], datapack.latest())
+        if drift:
+            summary["drift"] = [(i["scope"], i["reason"]) for i in drift]
+            log.warning("target portfolio differs from the DataPack: %s", [i["scope"] for i in drift])
+        held = [x["ticker"] for x in fixed_port["holdings"]]
         listed = {r["code"] for r in run_screen(h, run_id, as_of, held)[0] if r["in_list"]}
         s = await h.run_agent("sentinel", OVERNIGHT_TASK if overnight else "檢查今天的新資料是否對持股或市場方向構成重大變化。",
                               run_id, context={"holdings": held, **({"run_a": run_a} if overnight else {})})
@@ -132,9 +138,18 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
         h.bb.put_artifact(run_id, "sentinel", "sentinel_report", as_of[:10] + ("B" if overnight else ""), s.result)
         major = [i for i in s.result["items"] if i["level"] == "major"]
         d = h.bb.get_artifact("direction_report", "current")
-        if not overnight and d and d["created_at"] > port["created_at"]:
-            # the weekly Director refresh: the Trader reviews the book against the new direction
-            major.append({"scope": "market", "level": "major", "reason": "本週持股方向報告已更新，請依新方向檢視配置與現金"})
+        new_direction = bool(d and d["created_at"] > port["created_at"])
+        if not overnight and not new_direction and any(i["scope"] == "market" for i in major):
+            # the book is one concentrated bet: a market-level change can't wait for the weekly Director
+            summary["director"] = await director_refresh(h, as_of)
+            d = h.bb.get_artifact("direction_report", "current")
+            new_direction = bool(d and d["created_at"] > port["created_at"])
+        focus = (d["content"] if d else {}).get("focus")
+        if not overnight and new_direction:
+            # the Trader reviews the book against the new direction
+            major.append({"scope": "market", "level": "major", "reason": "持股方向報告已更新，請依新的主力押注重建持股與現金"})
+        if not overnight:   # Run A re-decides trades that never happened; Run B only watches the real book
+            major += [i for i in drift if i["scope"] not in {m["scope"] for m in major}]
         summary["major"] = [(i["scope"], i["reason"]) for i in major]
         if not major and overnight:
             summary["decision"] = "keep_run_a"
@@ -150,14 +165,37 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
         tick = [i["scope"] for i in major if i["scope"] != "market"]
         items = [(k, f"{k} 出現重大變化，請更新報告。", {"change": next(i for i in major if i["scope"] == k)})
                  for k in tick]
+        if not overnight and new_direction and focus:   # the names the new bet will buy need current reports
+            seg = compliance.segments()
+            items += [(k, f"{k} 屬於新的主力押注族群 {focus['segments']}，請更新報告。", {"change": focus})
+                      for k in sorted(listed - set(tick)) if seg.get(k) in focus["segments"]]
         await asyncio.gather(_fan_out(h, "bull", items, run_id, "bull_report"),
                              _fan_out(h, "bear", items, run_id, "bear_report"))
         t = await h.run_agent("trader", (
             "哨兵回報重大變化（見背景資料）。閱讀更新後的多空報告與相關 thesis，決定是否調整持股；"
             "不調整就回傳空的 changes 並說明理由。新買進（BUY）只能從分析名單（analysis_list）挑選。"), run_id,
-            context={"major_changes": major, "analysis_list": sorted(listed)}, schema="TradeDecision")
+            context={"major_changes": major, "analysis_list": sorted(listed), "focus": focus}, schema="TradeDecision")
         if t.status != "ok":
             raise RuntimeError(f"trader failed: {t.result}")
+        current = current_weights(port["content"])
+
+        def targets_of(decision: dict) -> dict[str, float]:
+            targets = dict(current)
+            for c in decision["changes"]:
+                targets[c["ticker"]] = 0.0 if c.get("action") == "SELL_ALL" else float(c.get("target_weight") or 0)
+            return targets
+
+        if t.result["changes"]:
+            try:   # rebuilding into a concentrated book is easy to get wrong: one chance to fix it, as in day0
+                fake = {"holdings": [{"ticker": k, "target_weight": v} for k, v in targets_of(t.result).items() if v > 0]}
+                enforce_compliance(h, run_id, fake, set(held), listed, as_of)
+            except RuntimeError as e:
+                t = await h.run_agent("trader", (
+                    f"你的調整未通過合規檢查：{e}。請修正後重新提交完整的 changes。"), run_id,
+                    context={"major_changes": major, "analysis_list": sorted(listed), "focus": focus,
+                             "previous": t.result}, schema="TradeDecision")
+                if t.status != "ok":
+                    raise RuntimeError(f"trader failed on the compliance retry: {t.result}")
         outside = [c.get("ticker") for c in t.result["changes"] if c.get("action") == "BUY" and c.get("ticker") not in listed]
         if outside:
             raise RuntimeError(f"trader bought stocks outside the analysis list: {outside}")
@@ -171,11 +209,10 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
         elif not t.result["changes"]:
             summary["dplan"] = await make_dplan(h, run_id, as_of, None, (0.0, 0.25), started,
                                                 failure="交易員判斷維持現有部位")
+            if drift and summary["dplan"]["file"]:   # the Trader accepted the real book: make it the target
+                h.bb.put_artifact(run_id, "code", "portfolio", "current", fixed_port)
         else:
-            current = current_weights(port["content"])
-            targets = dict(current)
-            for c in t.result["changes"]:
-                targets[c["ticker"]] = 0.0 if c.get("action") == "SELL_ALL" else float(c.get("target_weight") or 0)
+            targets = targets_of(t.result)
             fake = {"holdings": [{"ticker": k, "target_weight": v} for k, v in targets.items() if v > 0]}
             weights, cnotes = enforce_compliance(h, run_id, fake, set(held), listed, as_of)
             weights.update({k: 0.0 for k, v in targets.items() if v == 0})
@@ -183,7 +220,7 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
             summary["dplan"] = await make_dplan(h, run_id, as_of, weights, (0.0, 0.25), started)
             if summary["dplan"]["file"] and not summary["dplan"]["no_trade"]:
                 h.bb.put_artifact(run_id, "trader", "portfolio", "current",
-                                  updated_portfolio(port["content"], weights, t.result))
+                                  updated_portfolio(fixed_port, weights, t.result))
         h.bb.end_run(run_id, "ok" if summary.get("decision") == "keep_run_a" or summary["dplan"]["file"] else "failed")
     except Exception as e:
         log.exception("daily failed")
@@ -202,9 +239,21 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
 async def director_refresh(h: Harness, as_of: str) -> dict:
     """Weekly: the Director rewrites the direction report; the next Run A has the Trader review against it."""
     run_id = h.start_run("director", as_of)
+    port = h.bb.get_artifact("portfolio", "current")
+    held = [x["ticker"] for x in port["content"]["holdings"]] if port else []
+    capacity = compliance.focus_capacity({r["code"] for r in run_screen(h, run_id, as_of, held)[0] if r["in_list"]})
+    context = {"previous": (h.bb.get_artifact("direction_report", "current") or {}).get("content"),
+               "focus_capacity": capacity}
     d = await h.run_agent("director", "每週更新：根據最新資料重寫本基金的持股方向報告（regime、stance、各部位權重區間、"
-                                      "現金區間）。與上一版差異大時，在 change_triggers 說明原因。", run_id,
-                          context={"previous": (h.bb.get_artifact("direction_report", "current") or {}).get("content")})
+                                      "現金區間）。與上一版差異大時，在 change_triggers 說明原因。", run_id, context=context)
+    short = compliance.focus_shortfall(d.result["focus"], capacity) if d.status == "ok" else None
+    if short:      # the Trader can't build this: it would end in a no-trade plan
+        d = await h.run_agent("director", f"你的方向報告無法執行：{short}。請依背景資料 focus_capacity 改選或加入族群"
+                                          "（最多 2 個），重新提交完整報告。", run_id, context={**context, "previous": d.result})
+        short = compliance.focus_shortfall(d.result["focus"], capacity) if d.status == "ok" else None
+        if short:
+            log.error("director: %s", short)
+            d = AgentResult(d.agent_run_id, "failed", {"error": short}, d.usage)
     if d.status == "ok":
         h.bb.put_artifact(run_id, "director", "direction_report", "current", d.result)
     h.bb.end_run(run_id, d.status)
@@ -228,6 +277,36 @@ def updated_portfolio(port: dict, weights: dict[str, float], decision: dict) -> 
         holdings.append(x)
     return {**port, "holdings": holdings, "cash_target": max(0.0, 1 - sum(x["target_weight"] for x in holdings)),
             "rationale": decision.get("rationale", port.get("rationale"))}
+
+
+def reconcile(port: dict, dp: dict | None) -> tuple[dict, list[dict]]:
+    """Compare the target portfolio with the DataPack's actual holdings. They differ when a D-Plan was not
+    submitted or its orders were voided: the target already assumes the trade happened. Returns the target
+    portfolio corrected to what is really held (actual weights for names missing from it, unfilled buys dropped)
+    and one major item per mismatched ticker so the Trader decides again."""
+    if not dp or dp.get("holdings") is None:
+        return port, []
+    actual = {x["code"]: float(x.get("tradable_weight") or 0) for x in dp["holdings"] if x.get("shares")}
+    target = {x["ticker"]: x for x in port["holdings"]}
+    outcome = (dp.get("prev_day_orders") or {}).get("outcome")
+    why = f"（前一日委託結果：{outcome}，可能是 D-Plan 未繳交或委託無效）" if outcome else ""
+    items = []
+    for t in sorted(set(actual) - set(target)):
+        items.append({"scope": t, "level": "major", "reason": (
+            f"{t} 仍實際持有（權重 {actual[t]:.2%}），但目標持股已不含它：先前的賣出沒有生效{why}。"
+            "請重新判斷是否賣出。")})
+    for t in sorted(set(target) - set(actual)):
+        items.append({"scope": t, "level": "major", "reason": (
+            f"{t} 在目標持股中（目標權重 {float(target[t].get('target_weight') or 0):.2%}），但實際沒有持有："
+            f"先前的買進沒有生效{why}。請重新判斷是否買進。")})
+    if not items:
+        return port, []
+    holdings = [dict(target[t]) for t in target if t in actual]
+    for t in sorted(set(actual) - set(target)):
+        holdings.append({"ticker": t, "sleeve": "satellite", "target_weight": actual[t]})
+    fixed = {**port, "holdings": holdings,
+             "cash_target": max(0.0, 1 - sum(float(x.get("target_weight") or 0) for x in holdings))}
+    return fixed, items
 
 
 def current_weights(port: dict) -> dict[str, float]:
@@ -273,8 +352,8 @@ def strategy_facts() -> dict:
                                "20 日平均成交值 ≥ 3 億的 AI 供應鏈與防禦股，加上核心權值股 "
                                f"{cfg['screen']['core_exempt']}"),
             "sleeves": ("核心（台積電與流動性佳的 AI 龍頭）/ 衛星（動能最強的 AI 次產業）/ 防禦（金融、電信與民生必需）/ "
-                        "現金；各部位的比例區間由主管 Agent 依市場 regime（risk_on / neutral / risk_off）決定，"
-                        "市場轉弱時提高防禦與現金"),
+                        "現金；主管 Agent 依市場 regime（risk_on / neutral / risk_off）選定單一主力族群集中押注，"
+                        "市場轉弱時改押防禦族群並提高現金"),
             "process": ("主管 Agent 依總經、美股與費半、次產業輪動決定各部位方向與比例；看多與看空研究員 Agent 對名單內"
                         "每檔撰寫報告；交易員 Agent 決定持股權重並為每檔寫下 thesis 與監控條件；哨兵 Agent 每日比對新資料"
                         "與 thesis，重大變化才觸發調整；所有數字來自記錄在案的工具呼叫"),
@@ -283,7 +362,7 @@ def strategy_facts() -> dict:
             "targets_soft": fund["guidance"],
             "hard_limits": "持股 20–30 檔、現金 0–25%、台積電 ≤ 25%、其他個股 ≤ 10%、整張、只做多、"
                            "對每檔主動式 ETF 前 15 大持股的 Active Share ≥ 15%",
-            "ai_sleeves_min": "核心 + 衛星合計 ≥ 60%",
+            "concentration": "主力押注 1–2 個族群、占淨值 ≥ 60%；其餘持股每檔 ≤ 1.5%，僅滿足檔數下限；防禦時改押與科技股反向的電信民生或金融",
         }}
 
 
@@ -401,17 +480,24 @@ def enforce_compliance(h: Harness, run_id: int, port: dict, held: set[str], list
                        as_of: str) -> tuple[dict, list[str]]:
     """Check the Trader's targets; repair what code may repair. Returns ({ticker: weight}, notes); raises if the
     portfolio still breaks a rule that needs judgment (holdings count, Active Share)."""
-    from . import compliance
+    from . import dplan_build
     from .signals import etf_top15
     from .tools_core import _sdk
-    tops = etf_top15(_sdk(type("Ctx", (), {"as_of": as_of})))
+    sdk = _sdk(type("Ctx", (), {"as_of": as_of}))
+    tops = etf_top15(sdk)
     weights = {x["ticker"]: x["target_weight"] for x in port["holdings"]}
-    v = compliance.check(weights, held=held, analysis_list=listed, etf_top15=tops)
+    d = h.bb.get_artifact("direction_report", "current")
+    focus = (d["content"] if d else {}).get("focus")
+    td = dplan_build.next_trade_date(as_of)
+    book, _ = dplan_build.book_from(dplan_build.load_datapack(td), sdk, td, list(weights))
+    lot = {t: 1000 * book.prev_close[t] / book.nav for t in weights if t in book.prev_close}
+    rules = dict(focus=focus, lot=lot)
+    v = compliance.check(weights, held=held, analysis_list=listed, etf_top15=tops, **rules)
     notes = [f"violation: {x}" for x in v] + ([] if tops else ["warning: no active-ETF holdings, Active Share unchecked"])
     if v:
-        weights, fixes = compliance.repair(weights, held=held, analysis_list=listed)
+        weights, fixes = compliance.repair(weights, held=held, analysis_list=listed, **rules)
         notes += [f"repair: {x}" for x in fixes]
-        left = compliance.check(weights, held=held, analysis_list=listed, etf_top15=tops)
+        left = compliance.check(weights, held=held, analysis_list=listed, etf_top15=tops, **rules)
         if left:
             raise RuntimeError("compliance: " + "; ".join(map(str, left)))
     h.bb.put_artifact(run_id, "code", "compliance", "latest", {"weights": weights, "notes": notes})

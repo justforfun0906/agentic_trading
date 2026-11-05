@@ -4,12 +4,13 @@ Run from the repo root with the harness venv:  .venv-linux/bin/python discord_bo
 
 - `@bot <question>`, a DM or `!ask <question>`: the Concierge answers from the blackboard (read-only).
 - Attach a DataPack JSON (any message): validated, saved to data/datapacks/, summarised.
-- `!provide <id> [public]` + files or text: answers an agent's data request (stored as data in the doc store).
+- `!provide <id[,id...]> [public]` + files or text: returns Bloomberg's answer to agents' data requests (each
+  request is an English prompt for Bloomberg's built-in AI agent; stored as data in the doc store).
 - `!upload [public] [tickers...] [note]` + files (or files in a DM / with @bot): broker reports, transcripts,
   estimate sheets. Classified locally (type, broker, date, tickers, rating, target price, estimates) and filed.
 - `!docs [code|type]`, `!retag <doc_id> ...`: browse the archive and correct a classification.
 - `!status`, `!summary [run_id]`, `!requests`, `!dplan [date]`, `!strategy`, `!datapack`, `!here`, `!reset`, `!help`.
-- Background: posts new data requests, finished day0/daily summaries and new D-Plan files to the `!here` channel.
+- Background: posts new Bloomberg prompts, finished day0/daily summaries and new D-Plan files to the `!here` channel.
 
 Humans supply data only. Nothing said to the bot reaches the decision agents as an opinion.
 """
@@ -30,7 +31,7 @@ import discord
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from harness import concierge, datapack, ops  # noqa: E402  (loads .env and discord_bot/.env)
+from harness import bloomberg, concierge, dashboard, datapack, ops  # noqa: E402  (loads .env and discord_bot/.env)
 from harness.agent import Harness  # noqa: E402
 from harness.data import docs  # noqa: E402
 from harness.config import universe  # noqa: E402
@@ -55,13 +56,15 @@ RATING_ZH = {"buy": "買進", "outperform": "優於大盤", "neutral": "中立",
 HELP = """**Agent 基金經理人 · 管家**
 - `@我 <問題>`、私訊或 `!ask <問題>`：查詢團隊今天的工作（唯讀，不提供投資意見）
 - 直接附上 **DataPack JSON**（也可搭配 `!provide` / `!upload`）：驗證並存檔
-- `!provide <編號> [public]` + 附檔或文字：回覆 Agent 的補充資料請求　`!dismiss <編號> [原因]` 拿不到就關閉
+- `!requests`：把待補資料整理成要貼給 **Bloomberg 內建 AI Agent** 的英文 prompt
+- `!provide <編號[,編號...]> [public]` + Bloomberg 的回答（貼文字或附檔）：回覆一個或多個請求　`!dismiss <編號> [原因]` 拿不到就關閉
 - `!upload [public] [代號...] [備註]` + 附檔：主動提供券商報告、逐字稿、預估 Excel（私訊或 @我 附檔也可以）
   自動判斷類型、券商、日期、標的、評等、目標價、預估數字並歸檔
   （預設 restricted：全文不送進 LLM，Agent 只看到上述欄位；確認授權後才加 `public`）
 - `!docs [代號|report|transcript|estimates]` 查看已歸檔資料　`!retag <doc編號> [類型] [代號...] [public|restricted]` 修正分類
 - `!ops` 排程狀態（下一個交易日、繳交時段、Run A/B 結果）　`!run a|b|director|fetch` 立即執行
-- `!status` 系統狀態　`!summary [run]` 流程摘要　`!requests` 待補資料
+- `!status` 系統狀態　`!summary [run]` 流程摘要
+- `!dashboard` 投資組合儀表板（持股權重、部位配置、淨值 vs 加權指數、規則檢查）
 - `!dplan [日期]` 取得 D-Plan　`!strategy` 策略說明文件 PDF　`!datapack` 最新 DataPack　`!bloomberg` / `!cmoney` 資料範本　`!here` 設為通知頻道　`!reset` 清除對話"""
 
 
@@ -117,11 +120,24 @@ def dplan_note(name: str) -> str:
     return "（請在 T-1 19:30 ~ T 08:55 上傳後台並按「送出」）"
 
 
-def request_text(r: dict) -> str:
-    names = r.get("ticker_names") or {}
-    tickers = ", ".join(f"{t} {names.get(t, '')}".strip() for t in json.loads(r["tickers"] or "[]"))
-    return (f"📥 **補充資料請求 #{r['id']}**（{r['agent']}）\n需要：{r['what']}\n用途：{r['why']}"
-            + (f"\n標的：{tickers}" if tickers else "") + f"\n回覆：`!provide {r['id']}` 並附上檔案或文字")
+def prompt_messages(reqs: list[dict]) -> list[tuple[str, str]]:
+    """Requests → [(label, prompt)]: as few English prompts for Bloomberg's AI agent as the requests allow."""
+    out = []
+    for p in bloomberg.agent_prompts(reqs):
+        ids = ",".join(map(str, p["ids"]))
+        out.append((f"請求 {ids}：貼給 Bloomberg AI Agent，回覆用 `!provide {ids} public` 貼上它的回答", p["text"]))
+    return out
+
+
+async def send_prompts(target, reqs: list[dict], head: str, reply_to: discord.Message | None = None):
+    """One message per prompt, in a code block so it copies cleanly; very long prompts go as a .txt file."""
+    import io
+    await send(target, head, reply_to)
+    for label, text in prompt_messages(reqs):
+        if len(text) + len(label) + 10 <= DISCORD_LIMIT:
+            await target.send(f"{label}\n```\n{text}\n```")
+        else:
+            await target.send(label, file=discord.File(io.BytesIO(text.encode()), filename="bloomberg_prompt.txt"))
 
 
 class ConciergeBot(discord.Client):
@@ -170,8 +186,9 @@ class ConciergeBot(discord.Client):
         if new:
             # one message per pass: a Bull/Bear fan-out can raise several at once
             tags = " ".join(f"<@{u}>" for u in sorted(ALLOWED_USERS))
-            head = f"{tags}\n📥 **Agent 需要補充資料（{len(new)} 件）**：取得後用 `!provide <編號>` 附上檔案或文字回覆。"
-            await send(ch, head + "\n\n" + "\n\n".join(map(request_text, new)))
+            head = (f"{tags}\n📥 **Agent 需要 Bloomberg 資料（{len(new)} 件）**：把下面的 prompt 貼給 Bloomberg 內建 AI "
+                    "Agent，再用 `!provide <編號> public` 把它的回答貼回來。")
+            await send_prompts(ch, new, head)
             for r in new:
                 self.h.bb.set_human_request(r["id"], "notified")
         done = self.h.bb._all("SELECT id FROM runs WHERE kind IN ('day0','daily') AND status NOT IN ('running', 'cancelled') AND id > ? "
@@ -249,11 +266,17 @@ class ConciergeBot(discord.Client):
                 await send(message.channel, concierge.status_text(self.h), message)
             elif cmd == "!requests":
                 reqs = concierge.pending_requests(self.h)
-                await send(message.channel, "\n\n".join(map(request_text, reqs)) or "目前沒有待補資料。", message)
+                if reqs:
+                    await send_prompts(message.channel, reqs, f"📥 待補資料 {len(reqs)} 件，整理成下面的 Bloomberg AI "
+                                       "Agent prompt：", message)
+                else:
+                    await message.reply("目前沒有待補資料。")
             elif cmd == "!summary":
                 await self.handle_summary(message, rest.strip())
             elif cmd == "!dplan":
                 await self.handle_dplan(message, rest.strip())
+            elif cmd == "!dashboard":
+                await self.handle_dashboard(message)
             elif cmd == "!strategy":
                 files = concierge.strategy_files()
                 if files:
@@ -336,6 +359,16 @@ class ConciergeBot(discord.Client):
             return
         await message.reply(f"`{files[-1].name}`{dplan_note(files[-1].name)}", file=discord.File(files[-1]))
 
+    async def handle_dashboard(self, message: discord.Message):
+        async with message.channel.typing():
+            try:
+                s, png = await asyncio.to_thread(dashboard.build)
+            except Exception as e:   # e.g. the market DB is locked by a running fetch
+                log.exception("dashboard failed")
+                await message.reply(f"❌ 儀表板產生失敗：{e}（若正在抓資料，稍後再試）")
+                return
+        await message.reply(dashboard.text(s), file=discord.File(png))
+
     async def handle_datapack(self, message: discord.Message, att: discord.Attachment):
         try:
             dp = json.loads(await att.read())
@@ -416,36 +449,43 @@ class ConciergeBot(discord.Client):
         if not await self.check_uploader(message):
             return
         n_dp = await self.take_datapacks(message)
-        m = re.match(r"#?(\d+)\s*(public)?\s*(.*)", rest.strip(), re.S)
+        m = re.match(r"#?(\d+(?:\s*,\s*#?\d+)*)\s*(public)?\s*(.*)", rest.strip(), re.S)
         if not m:
-            await message.reply("用法：`!provide <編號> [public]`，再附上檔案或在後面貼上文字。")
+            await message.reply("用法：`!provide <編號[,編號...]> [public]`，再附上檔案或在後面貼上 Bloomberg 的回答。")
             return
-        req_id, public, text = int(m.group(1)), bool(m.group(2)), m.group(3).strip()
-        req = self.h.bb.get_human_request(req_id)
-        if req is None:
-            await message.reply(f"找不到請求 #{req_id}。")
+        ids = list(dict.fromkeys(int(x) for x in re.findall(r"\d+", m.group(1))))
+        public, text = bool(m.group(2)), m.group(3).strip()
+        reqs = [self.h.bb.get_human_request(i) for i in ids]
+        if missing := [i for i, r in zip(ids, reqs) if r is None]:
+            await message.reply(f"找不到請求 {', '.join(f'#{i}' for i in missing)}。")
             return
+        label = ", ".join(f"#{i}" for i in ids)
         if not message.attachments and not text:
             if n_dp:
-                self.h.bb.fulfil_human_request(req_id, "使用者已上傳 DataPack（帳戶與持股已更新，用 latest DataPack 讀取）。")
-                await message.reply(f"已通知 {req['agent']}，請求 #{req_id} 標記為完成。")
+                for i in ids:
+                    self.h.bb.fulfil_human_request(i, "使用者已上傳 DataPack（帳戶與持股已更新，用 latest DataPack 讀取）。")
+                await message.reply(f"請求 {label} 標記為完成。")
             else:
-                await message.reply("請附上檔案，或在指令後面貼上資料內容。")
+                await message.reply("請附上檔案，或在指令後面貼上 Bloomberg 的回答。")
             return
-        tickers = json.loads(req["tickers"] or "[]")
-        fields = {"request_id": req_id}
-        lines = await self._store_files(message, f"req{req_id}", title=req["what"][:80], tickers=tickers,
+        tickers = list(dict.fromkeys(t for r in reqs for t in json.loads(r["tickers"] or "[]")))
+        fields = {"request_id": ids[0], "request_ids": ids, "source_hint": "Bloomberg AI agent"}
+        title = ("Bloomberg AI 回覆：" + reqs[0]["what"])[:80] if len(reqs) == 1 else f"Bloomberg AI 回覆（請求 {label}）"
+        lines = await self._store_files(message, f"req{ids[0]}", title=title, tickers=tickers,
                                         restricted=not public, fields=fields)
         if text:
-            doc_id = docs.add_doc("data", f"{req['what'][:80]} · 文字回覆", text, "operator upload", "human_upload",
-                                  f"discord:{message.id}", message.created_at.isoformat(), tickers,
+            doc_id = docs.add_doc("data", f"{title} · 文字回覆", text, "Bloomberg AI agent (operator paste)",
+                                  "human_upload", f"discord:{message.id}", message.created_at.isoformat(), tickers,
                                   fields={**fields, "restricted": not public})
             lines.append(f"✅ 文字 → doc #{doc_id}" if doc_id else "↩️ 文字內容已存在，略過")
-        ids = re.findall(r"doc #(\d+)", "\n".join(lines))
-        if ids:
-            self.h.bb.fulfil_human_request(req_id, f"使用者已上傳資料：doc {', '.join(ids)}（用 read_doc 讀取"
-                                           + ("" if public else "；restricted，只能看到 metadata") + "）。")
-            lines.append(f"已通知 {req['agent']}，請求 #{req_id} 標記為完成。")
+        doc_ids = re.findall(r"doc #(\d+)", "\n".join(lines))
+        if doc_ids:
+            for r in reqs:
+                self.h.bb.fulfil_human_request(r["id"], f"Bloomberg AI Agent 的回答：doc {', '.join(doc_ids)}（用 read_doc 讀取"
+                                               + ("" if public else "；restricted，只能看到 metadata") + "）。")
+            lines.append(f"已通知 {', '.join(sorted({r['agent'] for r in reqs}))}，請求 {label} 標記為完成。")
+            if not public:
+                lines.append("⚠️ 沒有加 `public`：Agent 只看得到標題與欄位，讀不到回答內容。")
         await send(message.channel, "\n".join(lines), message)
 
     async def handle_upload(self, message: discord.Message, rest: str):

@@ -149,6 +149,9 @@ high-dividend/low-vol (safe, but cannot win on NAV); generic multi-factor (weak 
 
 ## 5. Portfolio construction: core / satellite / ballast
 
+> **Superseded 2026-11-01:** concentrated bets replaced the sleeve targets and the 30% segment cap below. See the
+> `focus` rules in `harness/compliance.py` and `harness/prompts/director.md`.
+
 | Sleeve | Target | Contents | Turnover |
 |---|---|---|---|
 | **Core** | ~35–45% | 2330 (15–22%) + 3–5 liquid AI leaders with intact trend (e.g. 2454, 2317, 2308, 2382, 3711) | Low; rebalance only on band breach |

@@ -57,3 +57,17 @@ def test_clean_markdown_drops_boilerplate_keeps_tables():
     assert "\n\n\n" not in out
     kept = clean_markdown("y" * 2000 + "\nDisclaimer\n| 項目 | 2026F | 2027F |\n| EPS | 1 | 2 |")
     assert "Disclaimer" in kept   # numbers after the heading: nothing is cut
+
+
+def test_ingest_pdf_with_fixed_kind_skips_classification(tmp_path, monkeypatch):
+    """!provide stores PDFs with kind="report" and no classification: meta is empty and must not be indexed."""
+    from harness.data import ingest
+    stored = {}
+    monkeypatch.setattr(ingest, "to_text", lambda p: "鴻海 1Q26 法說會\n\nAI 伺服器營收成長")
+    monkeypatch.setattr(ingest.docs, "add_doc", lambda kind, title, *a, **k: stored.update(kind=kind, title=title) or 1)
+    p = tmp_path / "memo.pdf"
+    p.write_bytes(b"%PDF")
+    doc_id, n, meta = ingest.ingest_file(p, kind="report", title="req · memo.pdf", publisher="operator upload",
+                                         tickers=["2317"], restricted=True, fields={"request_id": 7})
+    assert doc_id == 1 and meta == {} and stored == {"kind": "report", "title": "req · memo.pdf"}
+    assert (tmp_path / "memo.md").exists()

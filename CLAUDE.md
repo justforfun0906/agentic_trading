@@ -42,13 +42,21 @@ stocks with NT$1B of virtual capital. Prelims run 2026-10-26 → 11-27 (24 tradi
   - Agents decide. Code owns share counts, IDs, the D-Plan, rules and validation.
   - Every number an agent cites must come from a logged tool call.
   - If anything fails, emit a valid no-trade D-Plan.
-- Theme (draft): **主動AI供應鏈動能輪動**. Trend + momentum + AI supply chain + industry rotation, using a
-  core / satellite / ballast (financials & telecom) / cash structure. The AI sleeves are always ≥ 60%.
+- Theme: **主動AI供應鏈動能輪動**. Since 2026-11-01 the book is one concentrated bet: the Director picks 1–2 focus
+  segments carrying ≥ 60% of NAV; every other name is ≤ 1.5%, only to reach 20 holdings. Offense = an AI group;
+  defense = telecom/staples or financials, which move against tech. There is no AI floor: that was our own rule, not
+  the contest's (decided 2026-11-01). This departs from the PDF filed on 10-21 (AI ≥ 60% at all times), which can't be
+  re-uploaded.
 - LLM: Qwen via a hosted API (`model_provider: "alibaba"`), pinned version, temperature 0. Convert output to
   Traditional Chinese with OpenCC `s2twp`.
 - Infra: this server, with cron jobs from `harness/ops.py` (Run A when the DataPack arrives, fallback 21:15; Run B 05:45).
   A Discord bot (`discord_bot/`, run with `.venv-linux`) fronts the Concierge: questions, DataPack in, data
   requests, D-Plan out. Manual upload + 送出. Uploads are data only and restricted (not sent to the LLM) by default.
+- Data requests (decided 2026-11-02): agents write each one as an English prompt for Bloomberg's built-in AI agent;
+  `!requests` consolidates the open ones (`bloomberg.agent_prompts`), the team pastes them into Bloomberg and returns
+  the answer with `!provide <id,id...> public`. The team no longer looks for documents by hand.
+- Rebound signals: 融資融券 (per stock + market, TWSE/TPEx) and TAIEX options (P/C ratios, ATM IV proxy, OI walls,
+  max pain, institutional call/put OI from TAIFEX) → `market_sentiment`, `stock_signals`, facts `mkt:MARGIN`/`mkt:TXO`.
 - Institutional research reports are available → signal A6 (revision-based). Reports are copyrighted: never commit
   them (`research/` is gitignored), and send only extracted fields to external APIs until the terms are confirmed.
 

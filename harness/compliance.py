@@ -2,7 +2,8 @@
 
 Hard rules (contest) and the limits our strategy document declares are both enforced here, so trades can't drift
 from the declaration: 20–30 names from the 150 list, cash 0–25% (kept inside a buffer), 2330 ≤ 25%, others ≤ 10%,
-AI supply-chain segments ≥ 60%, any one segment ≤ 30%, no off_theme names, new buys only from the analysis list,
+no off_theme names, new buys only from the analysis list, the Director's concentrated bet (at least 60% of NAV in
+its focus segments, everything else small lots that only fill the 20-name minimum),
 and Active Share ≥ 15% against every active ETF's top 15 when their holdings are known.
 
 `check()` lists violations (the Trader gets them back to fix); `repair()` is the deterministic last resort.
@@ -16,9 +17,9 @@ from .config import settings, universe
 TSMC = "2330"
 HARD_TSMC, HARD_NAME = 0.25, 0.10
 BUFFER = 0.005                 # stay this far inside hard caps: fills at VWAP move weights
-CASH_BAND = (0.01, 0.23)       # inside the 0–25% hard band; posture checks use T-1 closes, fills use T VWAP
-SEGMENT_CAP = 0.30             # declared in the strategy document
-AI_MIN = 0.60                  # declared: core + satellite ≥ 60%
+CASH_BAND = (0.03, 0.23)       # inside the 0–25% hard band; a one-day rebuild fills at T VWAP, not the T-1 closes
+FOCUS_MIN = 0.60               # the focus segments carry at least this much of NAV
+FILLER_CAP = 0.015             # a name outside the focus segments: enough to count towards 20 holdings, no more
 ACTIVE_SHARE_MIN = 0.15
 
 
@@ -50,9 +51,40 @@ def active_share(ours: dict[str, float], etf: dict[str, float], top: int = 15) -
     return min(raw, norm)
 
 
+def name_cap(t: str, seg: dict[str, str], focus: dict | None, lot: dict[str, float] | None) -> float:
+    """Largest weight allowed for one name: the contest cap, or the filler cap (at least one lot) outside the focus."""
+    hard = (HARD_TSMC if t == TSMC else HARD_NAME) - BUFFER
+    if not focus or seg.get(t) in focus["segments"]:
+        return hard
+    return min(hard, max(FILLER_CAP, (lot or {}).get(t, 0) * 1.05))
+
+
+def focus_capacity(listed: set[str]) -> dict[str, dict]:
+    """What each segment can carry: the names we may own (analysis list) at their caps. A bet on a segment with too
+    few of them can't reach FOCUS_MIN whatever the Trader does."""
+    out: dict[str, dict] = {}
+    for t, s in segments().items():
+        if t in listed:
+            e = out.setdefault(s, {"names": [], "capacity": 0.0})
+            e["names"].append(t)
+            e["capacity"] = round(e["capacity"] + (HARD_TSMC if t == TSMC else HARD_NAME) - BUFFER, 4)
+    return out
+
+
+def focus_shortfall(focus: dict, capacity: dict[str, dict]) -> str | None:
+    """Why this bet can't be built, or None."""
+    room = sum(capacity.get(s, {}).get("capacity", 0) for s in focus["segments"])
+    if room < focus["weight_range"][0]:
+        n = sum(len(capacity.get(s, {}).get("names", [])) for s in focus["segments"])
+        return f"focus {focus['segments']} 可買標的只有 {n} 檔，依單檔上限最多 {room:.1%}，低於下限 {focus['weight_range'][0]:.0%}"
+    return None
+
+
 def check(weights: dict[str, float], *, held: set[str], analysis_list: set[str],
-          etf_top15: dict[str, dict[str, float]] | None = None) -> list[Violation]:
-    """weights: ticker → target weight of nav_tradable (cash = 1 − Σ)."""
+          etf_top15: dict[str, dict[str, float]] | None = None, focus: dict | None = None,
+          lot: dict[str, float] | None = None) -> list[Violation]:
+    """weights: ticker → target weight of nav_tradable (cash = 1 − Σ). focus: the Director's bet ({mode, segments}).
+    lot: ticker → weight of one lot; a target below one lot would round to zero shares and lose a holding."""
     v: list[Violation] = []
     seg = segments()
     names = {t: w for t, w in weights.items() if w > 0}
@@ -62,9 +94,11 @@ def check(weights: dict[str, float], *, held: set[str], analysis_list: set[str],
     for t in sorted(set(names) - set(seg)):
         v.append(Violation("universe", f"{t} is not in the 150-stock list"))
     for t, w in names.items():
-        cap = (HARD_TSMC if t == TSMC else HARD_NAME) - BUFFER
+        cap = name_cap(t, seg, focus, lot)
         if w > cap:
             v.append(Violation("weight_cap", f"{t} {w:.2%} > {cap:.2%}"))
+        if lot and w < lot.get(t, 0):
+            v.append(Violation("min_lot", f"{t} {w:.2%} is below one lot ({lot[t]:.2%})"))
     cash = 1 - sum(names.values())
     if not CASH_BAND[0] <= cash <= CASH_BAND[1]:
         v.append(Violation("cash", f"cash {cash:.2%} outside {CASH_BAND[0]:.0%}–{CASH_BAND[1]:.0%}"))
@@ -74,11 +108,9 @@ def check(weights: dict[str, float], *, held: set[str], analysis_list: set[str],
     for s, w in sorted(by_seg.items()):
         if s == "off_theme":
             v.append(Violation("off_theme", f"off_theme names {sorted(t for t in names if seg.get(t) == s)}"))
-        elif w > SEGMENT_CAP:
-            v.append(Violation("segment_cap", f"{s} {w:.2%} > {SEGMENT_CAP:.0%}"))
-    ai = sum(w for s, w in by_seg.items() if ai_segment(s))
-    if ai < AI_MIN:
-        v.append(Violation("ai_min", f"AI supply-chain segments {ai:.2%} < {AI_MIN:.0%} of NAV"))
+    if focus and sum(by_seg.get(s, 0) for s in focus["segments"]) < FOCUS_MIN:
+        v.append(Violation("focus_min", f"focus {focus['segments']} "
+                                        f"{sum(by_seg.get(s, 0) for s in focus['segments']):.2%} < {FOCUS_MIN:.0%} of NAV"))
     for t in sorted(set(names) - held - analysis_list):
         v.append(Violation("not_in_list", f"new buy {t} is not on today's analysis list"))
     for etf, top in (etf_top15 or {}).items():
@@ -88,9 +120,10 @@ def check(weights: dict[str, float], *, held: set[str], analysis_list: set[str],
     return v
 
 
-def repair(weights: dict[str, float], *, held: set[str], analysis_list: set[str]) -> tuple[dict[str, float], list[str]]:
-    """Deterministic fixes for what can be fixed without judgment. Returns (weights, notes). Holdings count and
-    Active Share need new names, which is the Trader's call, so those stay violations."""
+def repair(weights: dict[str, float], *, held: set[str], analysis_list: set[str], focus: dict | None = None,
+           lot: dict[str, float] | None = None) -> tuple[dict[str, float], list[str]]:
+    """Deterministic fixes for what can be fixed without judgment. Returns (weights, notes). Holdings count, the focus
+    minimum and Active Share need the Trader's call, so those stay violations."""
     seg = segments()
     notes = []
     w = {t: x for t, x in weights.items() if x > 0}
@@ -99,18 +132,13 @@ def repair(weights: dict[str, float], *, held: set[str], analysis_list: set[str]
             notes.append(f"dropped {t} ({'not allowed' if t in seg else 'not in universe'})")
             w.pop(t)
     for t in w:
-        cap = (HARD_TSMC if t == TSMC else HARD_NAME) - BUFFER
+        cap = name_cap(t, seg, focus, lot)
         if w[t] > cap:
             notes.append(f"clipped {t} {w[t]:.2%} → {cap:.2%}")
             w[t] = cap
-    for s in {seg[t] for t in w}:
-        tot = sum(x for t, x in w.items() if seg[t] == s)
-        if tot > SEGMENT_CAP - BUFFER:
-            k = (SEGMENT_CAP - BUFFER) / tot
-            notes.append(f"scaled {s} {tot:.2%} → {SEGMENT_CAP - BUFFER:.2%}")
-            for t in w:
-                if seg[t] == s:
-                    w[t] *= k
+        if lot and w[t] < lot.get(t, 0):
+            notes.append(f"raised {t} {w[t]:.2%} → one lot {lot[t]:.2%}")
+            w[t] = lot[t] * 1.02        # the target must survive rounding down to whole lots
     total = sum(w.values())
     lo, hi = 1 - CASH_BAND[1], 1 - CASH_BAND[0]
     if total > hi:
@@ -120,7 +148,7 @@ def repair(weights: dict[str, float], *, held: set[str], analysis_list: set[str]
         # scale up, but never through a cap: names at their cap stay there
         target = lo + BUFFER
         for _ in range(10):
-            room = {t: (HARD_TSMC if t == TSMC else HARD_NAME) - BUFFER - x for t, x in w.items()}
+            room = {t: name_cap(t, seg, focus, lot) - x for t, x in w.items()}
             free = sum(x for t, x in w.items() if room[t] > 1e-9)
             gap = target - sum(w.values())
             if gap <= 1e-9 or free <= 0:

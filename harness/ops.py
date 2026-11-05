@@ -6,7 +6,10 @@
     python -m harness.ops run-b                  Run B, Mon–Fri 05:45: US close + TX night session, Sentinel re-check
     python -m harness.ops director               weekly direction refresh (Sun 18:30)
     python -m harness.ops remind                 Sun–Thu 20:45: nudge when the DataPack has not arrived
+    python -m harness.ops remind-submit          Mon–Fri 00:00: tag the uploaders to upload the D-Plan and press 送出
     python -m harness.ops keepalive              every 10 min: restart the Discord bot if it is not running
+    python -m harness.ops site                   publish the public dashboard (every 10 min in session, then after
+                                                 the DataPack, Run A and Run B)
     python -m harness.ops status | install-cron | rehearse --as-of 2026-10-22T20:00:00+08:00
 
 The submission window for trade date T opens at 19:30 on the calendar day before T (so Monday's opens Sunday) and
@@ -46,10 +49,15 @@ CRON = """\
 30 18 * * 0    {run} director
 35 19 * * 0-4  {run} run-a --fallback --need-datapack
 45 20 * * 0-4  {run} remind
+0 0 * * 1-5    {run} remind-submit
 15 21 * * 0-4  {run} run-a --fallback
 30 23 * * 0-4  {run} run-a --fallback
 45 5 * * 1-5   {run} run-b
 */10 * * * *   {run} keepalive
+*/10 9-13 * * 1-5  {run} site
+0 18 * * 1-5   {run} site
+50 21 * * 0-4  {run} site
+10 6 * * 1-5   {run} site
 """
 
 
@@ -256,7 +264,8 @@ def job_run_a(force: bool = False, fallback: bool = False, now: datetime | None 
         a, b = window(td)
         n_req = _bb()._all("SELECT count(*) AS n FROM human_requests WHERE run_id=?", (summary.get("run_id"),))[0]["n"]
         if n_req:
-            summary["requests_note"] = f"這次流程向團隊要了 {n_req} 件補充資料（見通知或 `!requests`），補上後下一次流程會用到。"
+            summary["requests_note"] = (f"這次流程產生 {n_req} 件要問 Bloomberg AI Agent 的 prompt（見通知或 `!requests`），"
+                                       "回答貼回後下一次流程會用到。")
         if ok:
             notice(f"✅ **Run A 完成：交易日 {td} 的 D-Plan 已產生**\n{_brief(summary)}\n"
                    + (summary["requests_note"] + "\n" if n_req else "")
@@ -288,6 +297,10 @@ def job_run_b(now: datetime | None = None, fetch: bool = True) -> dict | None:
                 mdb = db()
                 log.info("US rows: %s", fetch_mod.yf_us_daily(mdb, "5d"))
                 log.info("TX rows: %s", fetch_mod.taifex_tx(mdb, 2))
+                try:   # last evening's 融資融券 (published ~21:30, after Run A); optional
+                    log.info("margin rows: %s", fetch_mod.margin(mdb, 2))
+                except Exception:
+                    log.exception("margin fetch failed")
             except Exception as e:
                 log.exception("overnight fetch failed")
                 notice(f"⚠️ Run B 隔夜資料抓取失敗（`{type(e).__name__}`），維持 Run A 版本，不用重新上傳。", mention=True)
@@ -337,6 +350,25 @@ def job_remind(now: datetime | None = None):
         return
     notice(f"⏰ 還沒收到交易日 {td} 的 DataPack。請到後台下載後丟進 Discord；"
            "21:15 前沒收到，會先用推估帳戶跑 Run A，收到後再自動重跑。", mention=True)
+
+
+def job_remind_submit(now: datetime | None = None):
+    """Midnight before trade date T: a missed submission is a warning (3 = disqualified), so tag the uploaders
+    every trading night with the file to upload. The backend's 送出 state is not visible from here."""
+    now = now or now_tpe()
+    td = trade_date_for(now)
+    if not in_window(now, td):
+        return
+    p = dplan_path(td)
+    if not p.exists():
+        notice(f"🚨 交易日 {td} 的 D-Plan 還沒產生！請馬上看 `!status`／重跑 Run A，08:55 前一定要上傳並按「送出」。"
+               "漏交會被記警告（累積 3 次取消資格）。", mention=True)
+        return
+    a = ops_record(td).get("run_a") or {}
+    notice(f"📮 繳交提醒：請現在把 `{p.name}` 上傳後台並按「送出」（期限 {td} 08:55）。"
+           f"內容：{(a.get('summary') or '').splitlines()[0] if a.get('summary') else '見檔案'}。"
+           "漏交會被記警告（累積 3 次取消資格）。05:45 的 Run B 若有新版本會另外通知，沒醒來也沒關係，"
+           "已送出的這一版仍然有效。", mention=True)
 
 
 def job_keepalive():
@@ -390,6 +422,19 @@ def _locked(p: Path) -> bool:
             return False
         except BlockingIOError:
             return True
+
+
+def job_site():
+    """Publish the GitHub Pages dashboard. Takes the ops lock (DuckDB: no reader while a job writes) but never queues
+    behind a long job: the next run is 10 minutes away."""
+    from . import fundsite
+    try:
+        with lock(wait_s=300):
+            log.info("site: %s", fundsite.publish())
+    except TimeoutError:
+        log.info("site: another ops job holds the lock; skipped")
+    except Exception:
+        log.exception("site publish failed")
 
 
 def install_cron() -> str:
@@ -449,8 +494,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     ap = argparse.ArgumentParser(prog="harness.ops")
-    ap.add_argument("job", choices=["fetch", "run-a", "run-b", "director", "remind", "keepalive", "status",
-                                    "install-cron", "rehearse"])
+    ap.add_argument("job", choices=["fetch", "run-a", "run-b", "director", "remind", "remind-submit", "keepalive", "status",
+                                    "install-cron", "rehearse", "site"])
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--fallback", action="store_true")
     ap.add_argument("--no-fetch", action="store_true")
@@ -472,8 +517,12 @@ def main():
         job_director(now)
     elif a.job == "remind":
         job_remind(now)
+    elif a.job == "remind-submit":
+        job_remind_submit(now)
     elif a.job == "keepalive":
         job_keepalive()
+    elif a.job == "site":
+        job_site()
     elif a.job == "status":
         print(status_text())
     elif a.job == "install-cron":
