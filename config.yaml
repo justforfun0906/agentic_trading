@@ -90,3 +90,7 @@ site:                          # public dashboard on GitHub Pages (harness/funds
   push: true
   reveal_pending: false        # tomorrow's orders stay private until the session opens
   fund_name: 主動AI供應鏈動能輪動
+
+portal:                        # contest backend automation (harness/portal.py); needs ESUN_EMAIL / ESUN_PASSWORD in .env
+  auto_datapack: true          # ops pull-datapack downloads the DataPack, then starts Run A
+  auto_submit: true            # check + submit the D-Plan after Run A / a new Run B version, 00:00 and 07:30 (--final)

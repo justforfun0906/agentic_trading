@@ -6,7 +6,13 @@
     python -m harness.ops run-b                  Run B, Mon–Fri 05:45: US close + TX night session, Sentinel re-check
     python -m harness.ops director               weekly direction refresh (Sun 18:30)
     python -m harness.ops remind                 Sun–Thu 20:45: nudge when the DataPack has not arrived
-    python -m harness.ops remind-submit          Mon–Fri 00:00: tag the uploaders to upload the D-Plan and press 送出
+    python -m harness.ops remind-submit          Mon–Fri 00:00: auto-submit if the portal is configured, else tag the
+                                                 uploaders to upload the D-Plan and press 送出
+    python -m harness.ops pull-datapack          Sun–Thu 19:30–23:50 every 10 min: download the DataPack from the
+                                                 backend (harness/portal.py), then Run A
+    python -m harness.ops portal-check           log in and print today's backend status (read-only)
+    python -m harness.ops submit [--final]       check + submit today's D-Plan (also after Run A / a new Run B
+                                                 version); --final (07:30) submits even with red audit items
     python -m harness.ops keepalive              every 10 min: restart the Discord bot if it is not running
     python -m harness.ops site                   publish the public dashboard (every 10 min in session, then after
                                                  the DataPack, Run A and Run B)
@@ -50,6 +56,8 @@ CRON = """\
 35 19 * * 0-4  {run} run-a --fallback --need-datapack
 45 20 * * 0-4  {run} remind
 0 0 * * 1-5    {run} remind-submit
+*/10 19-23 * * 0-4  {run} pull-datapack
+30 7 * * 1-5   {run} submit --final
 15 21 * * 0-4  {run} run-a --fallback
 30 23 * * 0-4  {run} run-a --fallback
 45 5 * * 1-5   {run} run-b
@@ -269,12 +277,14 @@ def job_run_a(force: bool = False, fallback: bool = False, now: datetime | None 
         if ok:
             notice(f"✅ **Run A 完成：交易日 {td} 的 D-Plan 已產生**\n{_brief(summary)}\n"
                    + (summary["requests_note"] + "\n" if n_req else "")
-                   + f"請上傳後台並按「送出」（{b:%m-%d %H:%M} 前）。"
+                   + ("接著自動送出到後台。" if auto_submit() else f"請上傳後台並按「送出」（{b:%m-%d %H:%M} 前）。")
                    + ("" if dp else "\n⚠️ 這版沒有 DataPack，帳戶是推估的；把 DataPack 丟進 Discord 後會自動重跑。"),
                    mention=True)
         else:
             notice(f"❌ **Run A 失敗：交易日 {td} 沒有產生 D-Plan**\n{_brief(summary)}\n請通知開發者。", mention=True)
-        return rec
+    if ok and auto_submit():
+        job_submit(now_tpe())
+    return rec
 
 
 def job_run_b(now: datetime | None = None, fetch: bool = True) -> dict | None:
@@ -323,12 +333,15 @@ def job_run_b(now: datetime | None = None, fetch: bool = True) -> dict | None:
                                    "new_version": new, "summary": _brief(summary)})["run_b"]
         if new:
             notice(f"🔁 **Run B 產生新版 D-Plan（交易日 {td}）**\n{_brief(summary)}\n"
-                   "請在 08:55 前重新上傳並按「送出」（以最後一次送出為準）。", mention=True)
+                   + ("接著自動送出到後台（以最後一次送出為準）。" if auto_submit()
+                      else "請在 08:55 前重新上傳並按「送出」（以最後一次送出為準）。"), mention=not auto_submit())
         elif summary.get("error") or d.get("restored"):
             notice(f"⚠️ Run B 沒有完成（{_brief(summary)[:200]}），維持 Run A 版本，不用重新上傳。")
         else:
             notice(f"🌅 Run B：隔夜沒有重大變化，維持 Run A 版本，不用重新上傳。（交易日 {td}）")
-        return rec
+    if new and auto_submit():
+        job_submit(now_tpe())
+    return rec
 
 
 def job_director(now: datetime | None = None):
@@ -352,12 +365,112 @@ def job_remind(now: datetime | None = None):
            "21:15 前沒收到，會先用推估帳戶跑 Run A，收到後再自動重跑。", mention=True)
 
 
+def auto_submit() -> bool:
+    from . import portal
+    return bool(settings().get("portal", {}).get("auto_submit", True)) and portal.configured()
+
+
+def _settled(dp: dict) -> bool:
+    return bool(dp.get("account")) and "prev_settlement" not in (dp.get("missing") or []) and bool(dp.get("as_of_date"))
+
+
+def job_pull_datapack(now: datetime | None = None) -> bool:
+    """Download today's DataPack from the backend; a new one starts Run A (on the real account)."""
+    from . import datapack, portal
+    now = now or now_tpe()
+    td = trade_date_for(now)
+    if not portal.configured() or not settings().get("portal", {}).get("auto_datapack", True):
+        return False
+    if not in_window(now, td):
+        return False
+    if datapack_sha(td) and _settled(json.loads((datapack.DIR / f"DataPack_{settings()['team_id']}_{td}.json").read_text())):
+        return False
+    try:
+        dp = portal.Portal().datapack()
+    except portal.PortalError as e:
+        log.info("DataPack not available yet: %s", e)
+        return False
+    if dp.get("trade_date") != td:
+        log.info("backend DataPack is for %s, waiting for %s", dp.get("trade_date"), td)
+        return False
+    if not _settled(dp):   # served before settlement: no account, no holdings. Using it would empty the book
+        log.info("backend DataPack for %s is not settled yet (missing %s)", td, dp.get("missing"))
+        return False
+    errors, warnings = datapack.validate(dp)
+    if errors:
+        notice(f"⚠️ 從後台下載的 DataPack（{td}）驗證失敗：{errors[:3]}。請手動檢查。", mention=True)
+        return False
+    p = datapack.save(dp)
+    _bb().put_artifact(None, "operator", "datapack", td, {"file": str(p), "summary": datapack.summary(dp),
+                                                          "warnings": warnings, "source": "portal"})
+    notice(f"📥 已自動從後台下載交易日 {td} 的 DataPack" + (f"（注意：{'；'.join(warnings[:3])}）" if warnings else "")
+           + "，開始 Run A。")
+    job_run_a(now=now)
+    return True
+
+
+def job_submit(now: datetime | None = None, final: bool = False) -> dict | None:
+    """Check today's D-Plan with the backend, then submit it (= 送出). Skips a file already received unchanged.
+    Red audit items (the day's trades would be voided) block the submission and alert the team, except with
+    final=True (07:30): a missing D-Plan is a sure warning, so then it goes in anyway."""
+    from . import portal
+    now = now or now_tpe()
+    td = trade_date_for(now)
+    if not portal.configured() or not in_window(now, td):
+        return None
+    path = dplan_path(td)
+    if not path.exists():
+        notice(f"🚨 交易日 {td} 的 D-Plan 還沒產生，無法自動送出！請馬上看 `!status`／重跑 Run A。", mention=True)
+        return None
+    raw = path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()[:12]
+    plan = json.loads(raw)
+    prev = ops_record(td).get("submit") or {}
+    try:
+        p = portal.Portal()
+        if prev.get("sha") == sha and portal.dplan_status(p.today()) == "received":
+            log.info("D-Plan %s already submitted and received", path.name)
+            return prev
+        v = p.validate(plan)
+        bad, warn = portal.audit_counts(v)
+        if v.get("ok") is False:
+            raise portal.PortalError(f"structure check failed: {(v.get('checks') or v.get('missing'))}"[:300])
+        if bad and not final:
+            notice(f"🚨 交易日 {td} 的 D-Plan 後台檢核有 {bad} 項未通過（送出的話當日交易會整批作廢），"
+                   "先不自動送出。請開發者檢查；07:30 若仍沒有可用版本，會照樣送出以免漏交。", mention=True)
+            return record(td, "submit", {"status": "blocked", "sha": sha, "bad": bad, "warn": warn,
+                                         "checks": str(v.get("audit") or v)[:800]})["submit"]
+        res = p.submit(plan)
+        bad, warn = portal.audit_counts(res) if (res.get("counts") or res.get("audit")) else (bad, warn)
+        today = p.today()
+    except portal.PortalError as e:
+        log.exception("submit failed")
+        notice(f"🚨 交易日 {td} 的 D-Plan 自動送出失敗：{str(e)[:200]}。請手動上傳 `{path.name}` 並按「送出」"
+               "（08:55 前）。", mention=True)
+        return record(td, "submit", {"status": "failed", "sha": sha, "error": str(e)[:300]})["submit"]
+    status = portal.dplan_status(today)
+    d = today.get("dplan") or {}
+    rec = record(td, "submit", {"status": status, "sha": sha, "file": path.name, "bad": bad, "warn": warn,
+                                "attempts_used": d.get("attempts_used"), "final": final})["submit"]
+    if status == "received":
+        notice(f"📮 已自動送出交易日 {td} 的 D-Plan（`{path.name}`），後台狀態：已繳交"
+               + (f"；{warn} 項警告" if warn else "") + (f"；⚠️ {bad} 項未通過，當日交易會作廢" if bad else "")
+               + f"。今日已送出 {d.get('attempts_used', '?')}/25 次。", mention=bool(bad))
+    else:
+        notice(f"🚨 交易日 {td} 的 D-Plan 已送出，但後台狀態是「{status}」。請登入後台確認，必要時手動送出。",
+               mention=True)
+    return rec
+
+
 def job_remind_submit(now: datetime | None = None):
-    """Midnight before trade date T: a missed submission is a warning (3 = disqualified), so tag the uploaders
-    every trading night with the file to upload. The backend's 送出 state is not visible from here."""
+    """Midnight before trade date T: a missed submission is a warning (3 = disqualified). With the portal
+    configured the plan is submitted (again, if it changed); otherwise tag the uploaders with the file."""
     now = now or now_tpe()
     td = trade_date_for(now)
     if not in_window(now, td):
+        return
+    if auto_submit():
+        job_submit(now)
         return
     p = dplan_path(td)
     if not p.exists():
@@ -494,10 +607,11 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     ap = argparse.ArgumentParser(prog="harness.ops")
-    ap.add_argument("job", choices=["fetch", "run-a", "run-b", "director", "remind", "remind-submit", "keepalive", "status",
+    ap.add_argument("job", choices=["fetch", "run-a", "run-b", "director", "remind", "remind-submit", "pull-datapack", "submit", "portal-check", "keepalive", "status",
                                     "install-cron", "rehearse", "site"])
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--fallback", action="store_true")
+    ap.add_argument("--final", action="store_true")
     ap.add_argument("--no-fetch", action="store_true")
     ap.add_argument("--need-datapack", action="store_true")
     ap.add_argument("--now", default=None, help="pretend clock (ISO, +08:00)")
@@ -519,6 +633,15 @@ def main():
         job_remind(now)
     elif a.job == "remind-submit":
         job_remind_submit(now)
+    elif a.job == "pull-datapack":
+        job_pull_datapack(now)
+    elif a.job == "portal-check":     # log in and read today's status: never downloads or submits
+        from . import portal
+        t = portal.Portal().today()
+        print(json.dumps({"window": t.get("window"), "dplan": t.get("dplan"), "daily": t.get("daily")},
+                         ensure_ascii=False, indent=1, default=str))
+    elif a.job == "submit":
+        print(json.dumps(job_submit(now, final=a.final), ensure_ascii=False, indent=1, default=str))
     elif a.job == "keepalive":
         job_keepalive()
     elif a.job == "site":

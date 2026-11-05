@@ -90,6 +90,7 @@ def test_remind_submit_at_midnight(monkeypatch, tmp_path):
     sent = []
     monkeypatch.setattr(ops, "notice", lambda text, mention=False: sent.append((text, mention)))
     monkeypatch.setattr(ops, "ops_record", lambda td: {"run_a": {"summary": "不交易，0 筆委託\n原因"}})
+    monkeypatch.setattr(ops, "auto_submit", lambda: False)
     plan = tmp_path / "D-Plan_X_2026-11-06.json"
     monkeypatch.setattr(ops, "dplan_path", lambda td: plan)
     ops.job_remind_submit(datetime.fromisoformat("2026-11-06T00:00:00+08:00"))
@@ -100,3 +101,83 @@ def test_remind_submit_at_midnight(monkeypatch, tmp_path):
     n = len(sent)
     ops.job_remind_submit(datetime.fromisoformat("2026-11-07T00:00:00+08:00"))   # Saturday: no trade date
     assert len(sent) == n
+
+
+class FakePortal:
+    calls: list = []
+    bad = 0
+    status_after = "received"
+
+    def __init__(self):
+        self.status = "missing"
+
+    def today(self):
+        return {"dplan": {"status": self.status, "attempts_used": 1}}
+
+    def validate(self, plan):
+        FakePortal.calls.append("validate")
+        return {"ok": True, "audit": {"counts": {"bad": FakePortal.bad, "warn": 1}}}
+
+    def submit(self, plan):
+        FakePortal.calls.append("submit")
+        self.status = FakePortal.status_after
+        return {"counts": {"bad": FakePortal.bad, "warn": 1}}
+
+
+def _submit_env(monkeypatch, tmp_path):
+    from harness import ops, portal
+    sent, recs = [], {}
+    monkeypatch.setattr(ops, "notice", lambda text, mention=False: sent.append((text, mention)))
+    monkeypatch.setattr(ops, "ops_record", lambda td: recs)
+    monkeypatch.setattr(ops, "record", lambda td, ph, d: recs.update({ph: d}) or recs)
+    monkeypatch.setattr(portal, "configured", lambda: True)
+    monkeypatch.setattr(portal, "Portal", FakePortal)
+    plan = tmp_path / "D-Plan_X_2026-11-06.json"
+    plan.write_text('{"trade_date": "2026-11-06"}')
+    monkeypatch.setattr(ops, "dplan_path", lambda td: plan)
+    FakePortal.calls, FakePortal.bad, FakePortal.status_after = [], 0, "received"
+    return ops, sent, recs
+
+
+def test_submit_validates_then_submits(monkeypatch, tmp_path):
+    from datetime import datetime
+    ops, sent, recs = _submit_env(monkeypatch, tmp_path)
+    r = ops.job_submit(datetime.fromisoformat("2026-11-06T00:00:00+08:00"))
+    assert FakePortal.calls == ["validate", "submit"]
+    assert r["status"] == "received" and "已自動送出" in sent[-1][0]
+
+
+def test_submit_blocks_red_items_until_final(monkeypatch, tmp_path):
+    from datetime import datetime
+    ops, sent, recs = _submit_env(monkeypatch, tmp_path)
+    FakePortal.bad = 2
+    r = ops.job_submit(datetime.fromisoformat("2026-11-06T00:00:00+08:00"))
+    assert r["status"] == "blocked" and "submit" not in FakePortal.calls and sent[-1][1]
+    r = ops.job_submit(datetime.fromisoformat("2026-11-06T07:30:00+08:00"), final=True)
+    assert FakePortal.calls[-1] == "submit" and r["status"] == "received"
+
+
+def test_submit_outside_window_does_nothing(monkeypatch, tmp_path):
+    from datetime import datetime
+    ops, sent, recs = _submit_env(monkeypatch, tmp_path)
+    assert ops.job_submit(datetime.fromisoformat("2026-11-06T09:00:00+08:00")) is None
+    assert FakePortal.calls == []
+
+
+def test_pull_datapack_waits_for_settlement(monkeypatch, tmp_path):
+    from datetime import datetime
+    from harness import datapack, ops, portal
+    unsettled = {"doc_type": "DataPack", "team_id": "T", "trade_date": "2026-11-06", "as_of_date": None,
+                 "missing": ["prev_settlement", "prev_close"], "account": None, "holdings": None}
+
+    class P:
+        def datapack(self):
+            return unsettled
+    monkeypatch.setattr(portal, "configured", lambda: True)
+    monkeypatch.setattr(portal, "Portal", P)
+    monkeypatch.setattr(datapack, "DIR", tmp_path)
+    monkeypatch.setattr(ops, "datapack_sha", lambda td: None)
+    ran = []
+    monkeypatch.setattr(ops, "job_run_a", lambda **k: ran.append(k))
+    assert ops.job_pull_datapack(datetime.fromisoformat("2026-11-05T19:40:00+08:00")) is False
+    assert ran == [] and not list(tmp_path.iterdir())
