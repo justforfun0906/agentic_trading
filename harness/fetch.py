@@ -513,6 +513,127 @@ def margin(mdb: MarketDB, days: int = 1) -> int:
     return total
 
 
+# --- dashboard-only market gauges (fund site; no agent reads these) ---------------------------------------------
+TWSE_CLOSE_ALL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
+TAIFEX_FUT_DL = "https://www.taifex.com.tw/cht/3/futDataDown"
+TAIFEX_FUT_INST_DL = "https://www.taifex.com.tw/cht/3/futContractsDateDown"
+LEV_ETF = "00631L"   # 元大台灣50正2
+
+
+def twse_margin_day(d: date) -> tuple[dict, pd.DataFrame] | None:
+    """One session of TWSE credit for the maintenance ratio: market totals plus every listed security's margin lots
+    (MI_MARGN, selectType ALL: stocks and ETFs) valued at that day's close (MI_INDEX, ALLBUT0999). Returns the
+    summary row and the per-security frame (code, buy, sell, repay, prev, bal lots, close, vwap); None on a holiday."""
+    js = _get_json(TWSE_MARGIN, {"date": d.strftime("%Y%m%d"), "selectType": "ALL", "response": "json"})
+    if js.get("stat") != "OK":
+        return None
+    loan = per = None
+    for t in js.get("tables", []):
+        if "信用交易統計" in (t.get("title") or ""):
+            amt = {r[0]: r for r in t.get("data") or []}.get("融資金額(仟元)")
+            loan = (_num(amt[5]) or 0) * 1000 if amt else None
+        elif "彙總" in (t.get("title") or ""):
+            per = pd.DataFrame([{"code": r[0].strip(), "buy": _num(r[2]), "sell": _num(r[3]), "repay": _num(r[4]),
+                                 "prev": _num(r[5]), "bal": _num(r[6])} for r in t.get("data") or [] if len(r) >= 7])
+    if not loan or per is None or per.empty:
+        return None
+    time.sleep(3)
+    px = _get_json(TWSE_CLOSE_ALL, {"date": d.strftime("%Y%m%d"), "type": "ALLBUT0999", "response": "json"})
+    quotes = {}
+    for t in px.get("tables", []):
+        f = t.get("fields") or []
+        if "證券代號" in f and "收盤價" in f:
+            i_c, i_b, i_v, i_a = f.index("收盤價"), f.index("最後揭示買價"), f.index("成交股數"), f.index("成交金額")
+            for r in t.get("data") or []:
+                close = _num(r[i_c]) or _num(r[i_b])    # no trade: the last bid
+                vol, val = _num(r[i_v]), _num(r[i_a])
+                quotes[r[0].strip()] = (close, val / vol if vol and val else close)
+    if not quotes:
+        return None
+    per["close"] = per.code.map(lambda c: (quotes.get(c) or (None, None))[0])
+    per["vwap"] = per.code.map(lambda c: (quotes.get(c) or (None, None))[1])
+    priced = per.dropna(subset=["close"])
+    lev = per[per.code == LEV_ETF]
+    row = {"symbol": "TWSE", "date": d, "avail_at": pd.Timestamp(d) + MARGIN_AVAIL, "margin_loan": loan,
+           "margin_mv": float((priced.bal * 1000 * priced.close).sum()),
+           "unpriced_lots": float(per[per.close.isna()].bal.sum()), "n_securities": float(len(per))}
+    if not lev.empty:
+        r = lev.iloc[0]
+        row |= {"lev_bal": r.bal, "lev_prev": r.prev, "lev_buy": r.buy, "lev_sell": r.sell, "lev_repay": r.repay,
+                "lev_close": r.close, "lev_vwap": r.vwap}
+    return row, per
+
+
+def margin_maint(mdb: MarketDB, days: int = 1) -> int:
+    """Dataset 'margin_maint' (symbol TWSE): the inputs of the 上市 margin maintenance ratio, with and without
+    00631L. Ratios are computed by the fund site (harness/fundsite.py), not stored."""
+    n = 0
+    for d in reversed(_trading_days_back(days)):
+        try:
+            got = twse_margin_day(d)
+            if got:
+                n += mdb.upsert_series(_series([got[0]], "margin_maint", "twse"))
+        except Exception as e:
+            log.warning("margin_maint %s: %s", d, e)
+        time.sleep(3)
+    mdb.log_fetch("twse", f"{TWSE_MARGIN} + {TWSE_CLOSE_ALL}", n, f"margin maintenance inputs {days} days")
+    return n
+
+
+def tmf_retail(mdb: MarketDB, days: int = 3) -> int:
+    """Dataset 'tmf_retail' (symbol TMF, 微型臺指期貨): total open interest (regular session, all single-month
+    contracts) and the three institutions' long / short OI. Retail = market − institutions, so
+    retail long-short ratio = (inst short OI − inst long OI) / total OI."""
+    now = datetime.now(TPE)
+    # TAIFEX refuses a range that ends on a day not yet published (~15:00)
+    end = now.date() if (now.hour, now.minute) >= (15, 30) else now.date() - timedelta(days=1)
+    start = end - timedelta(days=int(days * 1.5) + 3)
+    oi: dict[str, dict] = {}
+    for s, e in _month_chunks(start, end):
+        q = {"queryStartDate": s.strftime("%Y/%m/%d"), "queryEndDate": e.strftime("%Y/%m/%d")}
+        try:
+            df = _taifex_csv(TAIFEX_FUT_DL, {"down_type": "1", "commodity_id": "TMF", "commodity_id2": "", **q})
+            df = df[(df["契約"].str.strip() == "TMF") & (df["交易時段"].str.strip() == "一般")
+                    & ~df["到期月份(週別)"].str.contains("/")]
+            df = df.assign(oi=pd.to_numeric(df["未沖銷契約數"].str.replace(",", "").str.strip(), errors="coerce"),
+                           settle=pd.to_numeric(df["結算價"].str.strip(), errors="coerce"),
+                           m=df["到期月份(週別)"].str.strip())
+            for d, g in df.groupby(df["交易日期"].str.strip()):
+                near = g[g.m.str.fullmatch(r"\d{6}") & (g.oi > 0) & (g.settle > 0)].sort_values("m")
+                oi.setdefault(d, {})["oi_total"] = float(g.oi.sum())
+                if not near.empty:
+                    oi[d]["settle"] = near.settle.iloc[0]
+        except Exception as ex:
+            log.warning("tmf %s..%s: %s", s, e, ex)
+        time.sleep(2)
+        try:
+            df = _taifex_csv(TAIFEX_FUT_INST_DL, {"commodityId": "TMF", **q})
+            who = {"外資及陸資": "foreign", "自營商": "dealer", "投信": "trust"}
+            for _, r in df.iterrows():
+                w = who.get(str(r["身份別"]).strip())
+                if not w:
+                    continue
+                x = oi.setdefault(str(r["日期"]).strip(), {})
+                x[f"{w}_long_oi"] = _num(r["多方未平倉口數"])
+                x[f"{w}_short_oi"] = _num(r["空方未平倉口數"])
+        except Exception as ex:
+            log.warning("tmf inst %s..%s: %s", s, e, ex)
+        time.sleep(2)
+    rows = []
+    for d, x in oi.items():
+        if not x.get("oi_total") or "foreign_long_oi" not in x:
+            continue
+        day = pd.Timestamp(d).date()
+        il = sum(x.get(f"{w}_long_oi") or 0 for w in ("foreign", "dealer", "trust"))
+        ish = sum(x.get(f"{w}_short_oi") or 0 for w in ("foreign", "dealer", "trust"))
+        rows.append({"symbol": "TMF", "date": day, "avail_at": pd.Timestamp(day) + OPT_AVAIL, **x,
+                     "inst_long_oi": il, "inst_short_oi": ish,
+                     "retail_long_oi": x["oi_total"] - il, "retail_short_oi": x["oi_total"] - ish})
+    n = mdb.upsert_series(_series(rows, "tmf_retail", "taifex"))
+    mdb.log_fetch("taifex", f"{TAIFEX_FUT_DL} + {TAIFEX_FUT_INST_DL}", n, f"TMF OI + institutional OI {days} days")
+    return n
+
+
 def _taifex_csv(url: str, data: dict) -> pd.DataFrame:
     """TAIFEX download endpoints answer Big5 CSV, or an HTML page with an alert on a bad query."""
     import io
@@ -806,6 +927,13 @@ def sentiment_backfill(mdb: MarketDB | None = None, days: int = 60):
     log.info("TXO: %s", txo(mdb, days))
 
 
+def gauges_backfill(mdb: MarketDB | None = None, days: int = 130):
+    """History for the fund site's market gauges (TMF retail ratio, margin maintenance)."""
+    mdb = mdb or db()
+    log.info("TMF retail: %s", tmf_retail(mdb, days))
+    log.info("margin maint: %s", margin_maint(mdb, days))
+
+
 def backfill(mdb: MarketDB | None = None):
     mdb = mdb or db()
     days = settings()["data"].get("history_days", 400)
@@ -832,6 +960,7 @@ def daily(mdb: MarketDB | None = None):
     for name, fn in (("inst", lambda: inst_flows(mdb, 3)), ("valuation", lambda: valuation_latest(mdb)),
                      ("revenue", lambda: revenue_latest(mdb)), ("TX", lambda: taifex_tx(mdb, 2)),
                      ("TXO", lambda: txo(mdb, 3)), ("margin", lambda: margin(mdb, 3)),
+                     ("TMF retail", lambda: tmf_retail(mdb, 5)), ("margin maint", lambda: margin_maint(mdb, 2)),
                      ("ETF holdings", lambda: etf_holdings(mdb))):
         try:
             log.info("%s rows: %s", name, fn())
@@ -842,7 +971,7 @@ def daily(mdb: MarketDB | None = None):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["backfill", "daily", "p0-backfill", "sentiment-backfill", "annual-reports",
+    p.add_argument("cmd", choices=["backfill", "daily", "p0-backfill", "sentiment-backfill", "gauges-backfill", "annual-reports",
                                     "status"])
     a = p.parse_args()
     if a.cmd == "backfill":
@@ -853,6 +982,8 @@ def main():
         p0_backfill()
     elif a.cmd == "sentiment-backfill":
         sentiment_backfill()
+    elif a.cmd == "gauges-backfill":
+        gauges_backfill()
     elif a.cmd == "annual-reports":
         print(annual_reports())
         return

@@ -393,6 +393,69 @@ def market(sdk, idx_live: dict) -> list[dict]:
     return out
 
 
+# --- market gauges (code only: TAIFEX / TWSE data, no agent) ----------------------------------------------
+GAUGE_DAYS = 120          # sessions shown
+LEV_WARMUP = 20           # sessions the 00631L loan estimate needs before it is shown
+MARGIN_RATE = 0.6         # 上市 融資成數: the broker lends 60% of the purchase price
+
+
+def lev_loan(m: pd.DataFrame) -> pd.Series:
+    """Estimated 00631L margin loan (NT$). TWSE publishes margin lots per security but the loan amount only for the
+    whole market, so it is rebuilt from the daily flows: start at 60% of the first day's position value, add 60% of
+    each day's new margin buys at that day's VWAP, retire sells and cash repayments at the running loan per lot.
+    00631L's margin book turns over ~10% a day, so the starting guess fades within a few weeks."""
+    loan, out = None, {}
+    for d, r in m.iterrows():
+        if pd.isna(r.get("lev_bal")):
+            out[d] = np.nan
+            continue
+        if loan is None or not r.get("lev_prev"):
+            loan = r.lev_bal * 1000 * r.lev_close * MARGIN_RATE
+        else:   # per lot on the reported previous balance: a split changes the lots, not the loan
+            per_lot = loan / r.lev_prev
+            loan += r.lev_buy * 1000 * r.lev_vwap * MARGIN_RATE - (r.lev_sell + r.lev_repay) * per_lot
+        out[d] = loan
+    return pd.Series(out, dtype=float)
+
+
+def gauges(sdk) -> dict:
+    """微型臺指 retail long-short ratio and the 上市 margin maintenance ratio / balance, with and without 00631L."""
+    since = (pd.Timestamp.now() - pd.Timedelta(days=int(GAUGE_DAYS * 1.6) + 60)).strftime("%Y-%m-%d")
+    tx = sdk.bars("TAIEX", "1d", start=since, adjusted=False).close
+    tx.index = [str(d.date()) for d in tx.index]
+    out: dict = {}
+
+    t = sdk.series("tmf_retail", ["TMF"], start=since)
+    if not t.empty:
+        t = t.pivot(index="date", columns="field", values="value").sort_index()
+        t = t[t.oi_total > 0].tail(GAUGE_DAYS)
+        out["tmf"] = [{"date": str(d)[:10], "ratio": (r.inst_short_oi - r.inst_long_oi) / r.oi_total,
+                       "oi": r.oi_total, "retail_long": r.retail_long_oi, "retail_short": r.retail_short_oi,
+                       "inst_net": r.inst_long_oi - r.inst_short_oi, "taiex": tx.get(str(d)[:10])}
+                      for d, r in t.iterrows()]
+
+    m = sdk.series("margin_maint", ["TWSE"], start=since)
+    if not m.empty:
+        m = m.pivot(index="date", columns="field", values="value").sort_index()
+        if "lev_bal" in m:
+            m["lev_loan"] = lev_loan(m)
+            m.loc[m.index[:LEV_WARMUP], "lev_loan"] = np.nan
+            m["lev_mv"] = m.lev_bal * 1000 * m.lev_close
+        else:
+            m["lev_loan"] = m["lev_mv"] = np.nan
+        rows = []
+        for d, r in m.tail(GAUGE_DAYS).iterrows():
+            ex = pd.notna(r.lev_loan)
+            rows.append({"date": str(d)[:10], "loan": r.margin_loan, "mv": r.margin_mv,
+                         "ratio": r.margin_mv / r.margin_loan,
+                         "loan_ex": r.margin_loan - r.lev_loan if ex else None,
+                         "ratio_ex": (r.margin_mv - r.lev_mv) / (r.margin_loan - r.lev_loan) if ex else None,
+                         "lev_loan": r.lev_loan if ex else None, "lev_mv": r.lev_mv, "lev_lots": r.get("lev_bal"),
+                         "taiex": tx.get(str(d)[:10])})
+        out["margin"] = rows
+    return out
+
+
 # --- the published snapshot -------------------------------------------------------------------------------
 def _sleeves() -> dict[str, str]:
     from .blackboard import Blackboard
@@ -446,6 +509,11 @@ def snapshot(now: datetime | None = None) -> dict:
         an = analytics(sdk, book, q)
         mk = market(sdk, q)
         etf = __import__("harness.signals", fromlist=["etf_top15"]).etf_top15(sdk)
+        try:   # an extra panel: never let it break the dashboard
+            gz = gauges(sdk)
+        except Exception:
+            log.exception("gauges")
+            gz = {}
     finally:
         if sdk._con is not None:
             sdk._con.close()
@@ -502,7 +570,7 @@ def snapshot(now: datetime | None = None) -> dict:
         "sleeve_names": SLEEVES, "checks": checks, "active_share": {e: round(a, 4) for e, a in sorted(act.items())},
         "official_warnings": [{"date": i.get("date"), "check": i.get("check_code"), "message": i.get("message")}
                               for i in incidents],
-        "market": mk,
+        "market": mk, "gauges": gz,
         "today_plan": _plan_view(book["plan"], True),
         "pending_plan": _plan_view(pending, bool(cfg["reveal_pending"])),
     }
