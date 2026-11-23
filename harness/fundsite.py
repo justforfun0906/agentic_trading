@@ -483,6 +483,49 @@ def _plan_view(plan: dict | None, reveal: bool) -> dict | None:
     return out
 
 
+def _after_view(plan: dict | None, now: datetime) -> dict | None:
+    """The book if the pending D-Plan fills: the start book of its trade date plus its orders, valued at the
+    previous closes (the order formula's prices). Fills at VWAP will move the real weights a little."""
+    from .dplan import cash_after, post_positions
+    if not plan:
+        return None
+    td = plan["trade_date"]
+    dp = load_datapack(td)
+    if not dp:
+        return None
+    orders = plan.get("orders") or []
+    sdk = _sdk(iso(now))
+    try:
+        book, _ = book_from(dp, sdk, td, sorted({o["ticker"] for o in orders}))
+    finally:
+        if sdk._con is not None:
+            sdk._con.close()
+    after = post_positions(orders, book)
+    sleeve_of, seg_of = _sleeves(), compliance.segments()
+    names = {u["code"]: u["name"] for u in universe()}
+    side = {}
+    for o in orders:
+        side[o["ticker"]] = o["side"]
+    rows, sleeves, segs = [], {}, {}
+    for t in sorted(set(book.holdings) | set(after)):
+        px = book.prev_close.get(t, 0)
+        w0, w1 = book.holdings.get(t, 0) * px / book.nav, after.get(t, 0) * px / book.nav
+        seg = seg_of.get(t, "unknown")
+        sl = sleeve_of.get(t) or ("defensive" if seg in DEFENSIVE else "?")
+        act = ("新買進" if not book.holdings.get(t) else "全數賣出" if not after.get(t) else
+               "加碼" if side.get(t) == "BUY" else "減碼" if side.get(t) == "SELL" else "續抱")
+        rows.append({"ticker": t, "name": names.get(t, ""), "segment_zh": SEG_ZH.get(seg, seg), "sleeve": sl,
+                     "shares_before": book.holdings.get(t, 0), "shares_after": after.get(t, 0),
+                     "weight_before": w0, "weight_after": w1, "action": act})
+        if w1 > 0:
+            sleeves[sl] = sleeves.get(sl, 0) + w1
+            segs[SEG_ZH.get(seg, seg)] = segs.get(SEG_ZH.get(seg, seg), 0) + w1
+    rows.sort(key=lambda r: (-r["weight_after"], -r["weight_before"]))
+    return {"trade_date": td, "nav": book.nav, "cash_before": book.cash / book.nav,
+            "cash_weight": cash_after(orders, book), "n_before": len(book.holdings), "n_after": len(after),
+            "sleeves": sleeves, "segments": dict(sorted(segs.items(), key=lambda kv: -kv[1])), "rows": rows}
+
+
 def snapshot(now: datetime | None = None) -> dict:
     now = (now or datetime.now(TPE)).astimezone(TPE)
     T, phase = session(now)
@@ -573,6 +616,7 @@ def snapshot(now: datetime | None = None) -> dict:
         "market": mk, "gauges": gz,
         "today_plan": _plan_view(book["plan"], True),
         "pending_plan": _plan_view(pending, bool(cfg["reveal_pending"])),
+        "pending_after": _after_view(pending, now) if cfg["reveal_pending"] else None,
     }
 
 

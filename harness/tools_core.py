@@ -265,7 +265,8 @@ async def db_schema(ctx: ToolContext, a: NoArgs):
                       "stock_daily (long: dataset, symbol, date, field, value, avail_at, source): inst = 三大法人 "
                       "net buy in shares (twse/tpex), valuation = per/pbr/dividend_yield (twse/tpex latest, finmind "
                       "history), revenue = monthly revenue (date = month start; mops latest with yoy/mom, finmind "
-                      "history), tx_day / tx_night = TAIEX futures near month (taifex), margin = 融資融券 per stock in "
+                      "history), tx_day / tx_night = TAIEX futures near month (taifex), tx_night_live = night session in "
+                      "progress (taifex_mis snapshot), margin = 融資融券 per stock in "
                       "lots (margin_bal/margin_limit/short_bal…, twse/tpex), margin_mkt = market 融資餘額 (symbols "
                       "TWSE/TPEX, margin_bal_value in NT$), txo = 臺指選擇權 stats (symbol TXO: pcr_oi, pcr_vol, "
                       "iv_atm_pct, call_wall, put_wall, max_pain, synthetic_fwd), txo_inst = institutions' TXO "
@@ -280,8 +281,9 @@ class ScreenArgs(BaseModel):
 
 
 @core_tool("uptrend_screen", "Deterministic uptrend screen (config `screen:`): MA5 > MA20 > MA50, "
-           "20d turnover ≥ 3億; analysis list = uptrend AI + uptrend defensive + core exemptions + holdings. New buys "
-           "must come from this list. Rows carry the standard indicator snapshot.", ScreenArgs)
+           "20d turnover ≥ 3億; analysis list = uptrend AI + uptrend defensive + core exemptions + holdings, plus every "
+           "liquid AI name when config screen.include_liquid_ai is on (reason=liquid_ai). New buys must come from "
+           "this list (`in_list`, not `uptrend`). Rows carry the standard indicator snapshot.", ScreenArgs)
 async def uptrend_screen(ctx: ToolContext, a: ScreenArgs):
     from .screen import screen
     port = ctx.harness.bb.get_artifact("portfolio", "current")
@@ -316,10 +318,13 @@ async def get_bars(ctx: ToolContext, a: BarsArgs):
 
 
 class SeriesArgs(BaseModel):
-    dataset: Literal["inst", "valuation", "revenue", "tx_day", "tx_night", "margin", "margin_mkt", "txo", "txo_inst",
+    dataset: Literal["inst", "valuation", "revenue", "tx_day", "tx_night", "tx_night_live", "margin", "margin_mkt", "txo", "txo_inst",
                      "consensus", "us_capex", "estimates"] = Field(
         description="inst = 三大法人買賣超 (shares); valuation = PER/PBR/yield; revenue = monthly revenue; "
-                    "tx_day / tx_night = TAIEX futures near month, regular / night session; margin = 融資融券 per "
+                    "tx_day / tx_night = TAIEX futures near month, regular / night session (exchange report, the night "
+                    "one out at 05:05); tx_night_live = the night session in progress (TAIFEX MIS snapshot: last, "
+                    "change/change_pct vs the day settlement, high/low, chg_60m, px_HHMM on each hour, asof_hhmm; "
+                    "dated by the trade date it leads into); margin = 融資融券 per "
                     "stock (lots); margin_mkt = market 融資餘額 (TWSE/TPEX); txo = TAIEX options stats (put/call "
                     "ratios, implied vol, OI walls, max pain); txo_inst = institutions' TAIEX options net OI; "
                     "consensus / us_capex = analyst estimates (Bloomberg, only if licensed)")
@@ -505,6 +510,47 @@ async def search_docs(ctx: ToolContext, a: SearchDocsArgs):
                 f["estimates"] = [e for e in est if e["ticker"] == a.ticker][:60]
         h["fields"] = f
     return {"hits": hits, "tip": "Uploaded estimates by broker and date: ticker_docs(code)."}
+
+
+class SearchNewsArgs(BaseModel):
+    since: str | None = Field(None, description="ISO time; default 16 hours before the run's as-of")
+    query: str | None = Field(None, description="Keywords (any of them), e.g. '國安基金 輝達'; empty = all headlines")
+    tickers: list[str] = Field(default_factory=list, description="Only items naming these universe codes")
+    announcements: bool = Field(True, description="Include 【公告】 company filings")
+    offset: int = Field(0, ge=0, description="Page through with next_offset")
+    limit: int = Field(150, le=200)
+
+
+@core_tool("search_news", "Yahoo股市 headlines collected every 10 minutes (最新、台股、國際、美股、科技、研究), newest "
+           "first, near-duplicates folded (n_similar). Never later than the run's as-of. Use read_news for an "
+           "article's text.", SearchNewsArgs)
+async def search_news(ctx: ToolContext, a: SearchNewsArgs):
+    from datetime import datetime, timedelta
+    from . import news
+    as_of = datetime.fromisoformat(ctx.as_of)
+    since = a.since or news.default_since(as_of)
+    out = await asyncio.to_thread(news.search, ctx.harness.bb, since, ctx.as_of, a.query, a.tickers or None,
+                                  a.announcements, a.offset, a.limit)
+    if out["total"] == 0 and not a.query and not a.tickers:
+        out["note"] = "No headlines stored for this period (the collector may not have run)."
+    return ToolOutput(out, [{"kind": "news", "url": news.RSS.format("news"), "since": since, "until": ctx.as_of}])
+
+
+class ReadNewsArgs(BaseModel):
+    news_id: int
+    max_chars: int = Field(4000, le=12000)
+
+
+@core_tool("read_news", "Full text of one news item from search_news (downloaded once, then cached).", ReadNewsArgs)
+async def read_news(ctx: ToolContext, a: ReadNewsArgs):
+    from . import news
+    r = await asyncio.to_thread(news.get, ctx.harness.bb, a.news_id)
+    if r is None or r["published_at"] > ctx.as_of:
+        raise LookupError(f"no news item {a.news_id} before {ctx.as_of}")
+    return ToolOutput({"id": r["id"], "title": r["title"], "published_at": r["published_at"], "link": r["link"],
+                       "tickers": [t for t in (r["tickers"] or "").split(",") if t],
+                       "text": (r["body"] or r["summary"] or "")[: a.max_chars]},
+                      [{"kind": "news", "url": r["link"], "published_at": r["published_at"]}])
 
 
 class TickerDocsArgs(BaseModel):

@@ -1,0 +1,96 @@
+# Harness configuration. Changing anything here that affects decisions = new code_version.
+
+team_id: TEAM_11980
+timezone: "+08:00"
+
+# Weekdays with no TW trading (TWSE holidaySchedule + unscheduled closures). 10-23: no TWSE data at all (closed);
+# 10-26: 光復節 make-up holiday, so the first prelim trade date is 10-27 (rules: its window opens 10-26 19:30).
+market_closed: ["2026-10-23", "2026-10-26", "2026-12-25"]
+
+paths:
+  market_db: data/market.duckdb
+  docs_db: data/docs.sqlite
+  blackboard: data/harness.sqlite
+  generated_tools: harness/generated
+  sandbox_dir: data/sandbox
+  universe: harness/data/universe.csv
+  segments: harness/data/segments.yaml
+  strategy_dir: out/strategy  # ETF strategy document PDFs (gitignored)
+  dplan_dir: out/dplan      # D-Plan_<team>_<date>.json files (gitignored); the Discord bot posts new ones
+
+llm:
+  provider: alibaba
+  base_url: https://dashscope-intl.aliyuncs.com/compatible-mode/v1
+  temperature: 0
+  to_traditional: true      # OpenCC s2twp on agent text output
+  max_retries: 7             # rate limits hit during Bull/Bear fan-out; backoff 3,6,12,24,48,60,60 s
+  max_concurrent_requests: 8
+  request_timeout_s: 180
+  tiers:                    # pinned snapshots
+    strong: { model: qwen3.8-max-0902,          extra_body: { enable_thinking: false } }
+    mid:    { model: qwen3.7-plus-2026-05-26,   extra_body: { enable_thinking: false } }
+    light:  { model: qwen3.7-flash-2026-07-15,  extra_body: { enable_thinking: false } }
+
+harness:
+  max_delegation_depth: 2   # ask_agent may nest at most this deep
+  tool_result_max_chars: 6000
+  concurrency: 8            # parallel agent runs in fan-out steps (e.g. Bull/Bear over 150 stocks)
+  auto_commit_tools: true   # git-commit every tool an agent creates
+  sandbox:
+    timeout_s: 90
+    memory_mb: 3072
+    allowed_imports: [math, statistics, datetime, json, re, collections, itertools, functools,
+                      typing, dataclasses, decimal, numpy, pandas, pandas_ta_classic]
+
+data:
+  history_days: 400
+  timeframes: ["60m", "1d", "1w"]
+  fugle:
+    requests_per_minute: 55
+  us_symbols:               # yfinance tickers
+    indices: ["^GSPC", "^NDX", "^SOX", "^VIX", "^TNX", "DX-Y.NYB", "TWD=X", "^TWII"]
+    stocks: [TSM, NVDA, AMD, AVGO, MU, SMCI, DELL, MSFT, GOOGL, AMZN, META, AAPL, ARM, ANET, VRT, ORCL]
+
+fund:
+  name: 主動AI供應鏈動能輪動
+  theme: 以趨勢與動能訊號，在台灣AI供應鏈各次產業間動態輪動，並以紀律化風控控制回檔
+  philosophy: >-
+    台灣是全球AI硬體供應鏈的核心，從晶圓代工、先進封裝、IC設計，到伺服器、散熱電源、PCB材料與高速傳輸，
+    皆受惠於雲端與AI資本支出的長期成長。然而各環節景氣與資金輪動快速，分散持有只會貼近大盤。本ETF由AI
+    Agent每日整合價量趨勢、法人籌碼、月營收、機構研究報告與國際產業訊息，辨識動能最強的次產業與個股，判斷明確後
+    集中押注單一族群；市場轉弱時則轉向與科技股反向的電信民生、金融等防禦族群並提高現金，追求明顯優於大盤之報酬。
+  guidance:                 # soft targets for agents; hard limits are enforced in code (Compliance)
+    focus_min: 0.60         # the Director's focus segments (1–2) carry at least this much of NAV
+    filler_cap: 0.015       # every other name: a small lot that only fills the 20-name minimum
+    holdings_target: [20, 24]
+    cash_plan: [0.04, 0.22]
+    name_cap: 0.095
+    tsmc_cap: 0.245
+
+screen:                     # uptrend screen (harness/screen.py): decides who gets Bull/Bear reports. 0 tokens.
+  ma_fast: 5                # uptrend = MA5 > MA20 > MA50 (bullish alignment)
+  ma_short: 20
+  ma_mid: 50
+  ma_slope_days: 10         # MA50 slope over this many days: reported as an indicator, not part of the definition
+  min_turnover_20d: 3.0e+8  # NT$, 20-day average of close × volume
+  ai_segments_exclude: [ballast_financials, ballast_telecom_staples, off_theme]
+  defensive_segments: [ballast_financials, ballast_telecom_staples]
+  core_exempt: ["2330", "2454", "2317", "2382", "3711"]   # always analysed, uptrend or not
+
+licensing:                  # data whose terms are unconfirmed stays out of agent tools (and so out of the LLM API)
+  bloomberg_to_llm: false   # set true only after confirming the Bloomberg license allows it
+  cmoney_to_llm: false      # same for CMoney exports
+
+ops:
+  prelim_start: "2026-10-26"   # D-Plans before this are dry runs: never used to project the book
+
+site:                          # public dashboard on GitHub Pages (harness/fundsite.py, cron `ops site`)
+  repo: justforfun0906.github.io   # local clone of the Pages repo, relative to the project root
+  subdir: fund                 # served at https://justforfun0906.github.io/fund/
+  push: true
+  reveal_pending: false        # tomorrow's orders stay private until the session opens
+  fund_name: 主動AI供應鏈動能輪動
+
+portal:                        # contest backend automation (harness/portal.py); needs ESUN_EMAIL / ESUN_PASSWORD in .env
+  auto_datapack: true          # ops pull-datapack downloads the DataPack, then starts Run A
+  auto_submit: true            # check + submit the D-Plan after Run A / a new Run B version, 01:00 and 08:15 (--final)

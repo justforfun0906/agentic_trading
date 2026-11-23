@@ -30,6 +30,18 @@ def test_market_holidays_are_skipped():
     assert ops.in_window(t("2026-10-26T19:35"), "2026-10-27")
 
 
+def test_run_a_waits_for_the_margin_balances():
+    # automatic Run A / DataPack download only from 23:30 on the evening the window opens, through the night
+    assert ops.run_a_start("2026-11-06").isoformat() == "2026-11-05T23:30:00+08:00"
+    assert ops.run_a_start("2026-11-09").isoformat() == "2026-11-08T23:30:00+08:00"   # Monday: Sunday evening
+    assert not ops.run_a_open(t("2026-11-05T19:40"), "2026-11-06")
+    assert not ops.run_a_open(t("2026-11-05T23:29"), "2026-11-06")
+    assert ops.run_a_open(t("2026-11-05T23:30"), "2026-11-06")
+    assert ops.run_a_open(t("2026-11-06T02:00"), "2026-11-06")
+    assert ops.job_run_a(now=t("2026-11-05T21:15"), fallback=True) is None
+    assert ops.job_pull_datapack(t("2026-11-05T19:40")) is False
+
+
 def test_prev_trade_date():
     assert ops.prev_trade_date("2026-10-27") == "2026-10-22"   # 10-23 closed, 10-26 holiday
     assert ops.prev_trade_date("2026-10-28") == "2026-10-27"
@@ -179,5 +191,34 @@ def test_pull_datapack_waits_for_settlement(monkeypatch, tmp_path):
     monkeypatch.setattr(ops, "datapack_sha", lambda td: None)
     ran = []
     monkeypatch.setattr(ops, "job_run_a", lambda **k: ran.append(k))
-    assert ops.job_pull_datapack(datetime.fromisoformat("2026-11-05T19:40:00+08:00")) is False
+    assert ops.job_pull_datapack(datetime.fromisoformat("2026-11-05T23:40:00+08:00")) is False
     assert ran == [] and not list(tmp_path.iterdir())
+
+
+def test_empty_datapack_counts_as_not_received(tmp_path, monkeypatch):
+    """A DataPack saved on a full disk (0 bytes) must not block the re-download or crash Run A (2026-11-19)."""
+    from harness import datapack, ops
+    monkeypatch.setattr(datapack, "DIR", tmp_path)
+    monkeypatch.setattr(ops, "settings", lambda: {"team_id": "TEAM_X"})
+    p = tmp_path / "DataPack_TEAM_X_2026-11-20.json"
+    p.write_text("")
+    assert ops.datapack_sha("2026-11-20") is None
+    p.write_text('{"trade_date": "2026-11-20"')
+    assert ops.datapack_sha("2026-11-20") is None
+    datapack.save({"team_id": "TEAM_X", "trade_date": "2026-11-20"})
+    assert ops.datapack_sha("2026-11-20") and not list(tmp_path.glob("*.tmp"))
+
+
+def test_holdings_pushed_to_the_cap_are_trimmed():
+    """2412 drifted to 10.01% on price alone and the no-trade plan was rejected (2026-11-24): trim it instead."""
+    from harness import dplan_build
+    book = dplan_build.Book.__new__(dplan_build.Book)
+    book.nav = 1_000_000_000
+    book.holdings = {"2412": 744_000, "2330": 100_000, "2886": 1_000_000}
+    book.prev_close = {"2412": 134.5, "2330": 2030.0, "2886": 40.0}
+    trims = dplan_build.cap_trims(book)
+    assert trims == {"2412": 0.095}          # 10.01% → 9.5%; 2330 at 20.3% and 2886 at 4% stay
+    d, u = dplan_build.apply_cap_trims([], ["2330", "2412", "2886"], trims)
+    assert d == [{"ticker": "2412", "action": "TRIM", "target_weight": 0.095}] and u == ["2330", "2886"]
+    d, u = dplan_build.apply_cap_trims([{"ticker": "2412", "action": "ADD", "target_weight": 0.12}], [], trims)
+    assert d == [{"ticker": "2412", "action": "TRIM", "target_weight": 0.095}]

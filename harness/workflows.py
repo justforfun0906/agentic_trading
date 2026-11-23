@@ -109,14 +109,142 @@ async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict
     return summary
 
 
-OVERNIGHT_TASK = ("隔夜檢查（Run B）：昨晚 Run A 之後新增的資料只有美股收盤與台指期夜盤。判斷它們是否對持股或市場方向"
-                  "構成重大變化；門檻比 Run A 高，只有明顯衝擊（例如費半或輝達大跌、夜盤大幅偏離）才算 major。"
-                  "Run A 的決定在背景資料 run_a。")
+OVERNIGHT_TASK = ("開盤前檢查（Run B）：Run A 之後新增的資料是美股收盤、完整的台指期夜盤（背景資料 night_session）與"
+                  "開盤前新聞摘要（news）。判斷它們是否對持股或市場方向構成重大變化；門檻比 Run A 高，只有明顯衝擊"
+                  "（例如費半或輝達大跌、夜盤大幅偏離、重大政策或事件）才算 major。Run A 的決定在背景資料 run_a。")
+
+SENTINEL_TASK = ("檢查今天的新資料是否對持股或市場方向構成重大變化。背景資料有今天的新聞摘要（news，消息面）與"
+                 "進行中的台指期夜盤（night_session）：消息與夜盤也要逐一對照持股 thesis 與方向報告。")
+
+DAILY_TRADER_TASK = (
+    "每日檢討（每天都要完整推論，沒有「不重要所以略過」的日子）。依序：\n"
+    "1. 讀新聞摘要（news）、夜盤（night_session）、哨兵報告（sentinel）與方向報告，寫下你對明天市場的判斷。\n"
+    "2. 逐檔看每檔持股與主力族群候選的多空報告（bull_bear_digest；需要細節用 read_artifact 讀全文），"
+    "檢查 thesis 與 monitors 是否仍成立。\n"
+    "3. 決定是否調整：要調整就在 changes 寫出完整的調整；維持不動就回傳空的 changes，但 rationale 必須說明"
+    "依據哪些新資訊、為何維持比調整好。thesis 有變化的持股用 thesis_updates 更新。\n"
+    "新買進（BUY）只能從分析名單（analysis_list）挑選。")
+
+OVERNIGHT_TRADER_TASK = (
+    "開盤前檢查（Run B）：Run A 的計畫已送出（背景資料 run_a）。根據隔夜美股、完整夜盤（night_session）、"
+    "開盤前新聞（news）與哨兵報告，判斷是否需要修改 Run A 的計畫。門檻比 Run A 高：沒有明顯的新資訊就回傳"
+    "空的 changes（維持 Run A），但 rationale 仍要寫出你看了哪些新資訊、為何不需修改。要修改時，changes 是相對於"
+    "Run A 目標的調整。新買進（BUY）只能從分析名單（analysis_list）挑選。")
+
+
+def news_view(digest: dict | None, tickers: set[str] | None = None, segment: str | None = None) -> dict | None:
+    """The digest as other agents see it: everything, or only what concerns some tickers / a segment (+ market)."""
+    if not digest:
+        return None
+    items = [{k: it.get(k) for k in ("headline", "summary", "why_it_matters", "scope", "tickers", "segments",
+                                      "direction", "importance")}
+             for it in digest.get("items") or []
+             if tickers is None or it.get("scope") == "market" or set(it.get("tickers") or []) & tickers
+             or (segment and segment in (it.get("segments") or []))]
+    return {"evidence_call": digest.get("call_id"), "slot": digest.get("slot"), "since": digest.get("since"),
+            "market_takeaway": digest.get("market_takeaway"), "items": items,
+            "note": "新聞編輯（newsdesk）的摘要；引用時 evidence 填 evidence_call。原文用 read_news / search_news。"}
+
+
+async def news_digest(h: Harness, run_id: int, as_of: str, slot: str, holdings: list[str],
+                      focus: dict | None) -> dict | None:
+    """Newsdesk reads every headline since the last digest and writes the day's news digest (artifact
+    news_digest/<date><slot> and /current). Its items are checked by code: article ids must exist before as_of,
+    figures must appear in the article text, tickers must be on the 150 list. Logged as a tool call to cite."""
+    from datetime import datetime
+    from . import news
+    from .config import universe
+    try:
+        n_new = await asyncio.to_thread(news.collect, h.bb)
+        log.info("news: %s new headlines", n_new)
+    except Exception:
+        log.exception("news collect failed")
+    at = datetime.fromisoformat(as_of)
+    # The window starts where the last digest of the *other* slot ended (PM covers since the AM digest and vice
+    # versa). A rerun of the same slot (e.g. Run A restarted) thus redoes the whole window instead of seeing only
+    # the news since the earlier attempt (2026-11-20).
+    prev = None
+    for row in h.bb._all("SELECT content FROM artifacts WHERE kind='news_digest' AND key != 'current' "
+                         "ORDER BY created_at DESC LIMIT 30"):
+        c = json.loads(row["content"])
+        if c.get("slot") != slot and (c.get("cutoff") or "") < as_of:
+            prev = {"content": c}
+            break
+    cutoff = prev["content"].get("cutoff") if prev else None
+    since = news.default_since(at)
+    if cutoff and news.default_since(at, 24) <= cutoff < as_of:
+        since = cutoff
+    n = news.search(h.bb, since, as_of, limit=1)["total"]
+    ctx = {"slot": slot, "since": since, "until": as_of, "n_headlines": n, "holdings": holdings, "focus": focus,
+           "previous_digest": ({"market_takeaway": prev["content"].get("market_takeaway"),
+                                "headlines": [it.get("headline") for it in prev["content"].get("items") or []]}
+                               if prev else None)}
+    r = await h.run_agent("newsdesk", (
+        f"撰寫{'開盤前' if slot == 'AM' else 'Run A 前'}的新聞摘要：{since} 到 {as_of} 共 {n} 則標題"
+        f"（search_news 請帶 since=\"{since}\"），全部看過後挑出重要的。"), run_id, context=ctx)
+    if r.status != "ok":
+        log.warning("newsdesk failed: %s", r.result)
+        return None
+    codes = {u["code"] for u in universe()}
+    items, dropped = [], []
+    for it in r.result["items"]:
+        ids = [i for i in it["news_ids"] if isinstance(i, int)]
+        rows = h.bb._all(f"SELECT id, link, title, published_at FROM news WHERE id IN ({','.join('?' * len(ids))}) "
+                         "AND published_at <= ?", (*ids, as_of)) if ids else []
+        if not rows:
+            dropped.append(it["headline"])
+            continue
+        text = news.text_of(h.bb, [x["id"] for x in rows])
+        figs = {k: v for k, v in (it.get("figures") or {}).items() if news.figure_in_text(v, text)}
+        items.append({**it, "news_ids": [x["id"] for x in rows], "articles": rows, "figures": dict(list(figs.items())[:4]),
+                      "tickers": [t for t in it.get("tickers") or [] if t in codes]})
+    content = {**r.result, "items": items, "dropped": dropped, "slot": slot, "since": since, "cutoff": as_of,
+               "n_headlines": n}
+    call_id = h.bb.log_tool_call(run_id, None, "code", "news_digest", {"slot": slot, "since": since}, True,
+                                 json.dumps(news_view(content), ensure_ascii=False),
+                                 [{"kind": "news", "url": news.RSS.format("news")}], 0)
+    content["call_id"] = call_id
+    h.bb.put_artifact(run_id, "newsdesk", "news_digest", f"{as_of[:10]}{slot}", content)
+    h.bb.put_artifact(run_id, "newsdesk", "news_digest", "current", content)
+    try:
+        from .ops import notice
+        top = sorted(items, key=lambda x: -x["importance"])[:5]
+        notice(f"📰 **{'開盤前' if slot == 'AM' else 'Run A 前'}新聞摘要**（{n} 則標題）\n{content['market_takeaway']}\n"
+               + "\n".join(f"- [{it['importance']}] {it['headline']}" for it in top))
+    except Exception:
+        log.exception("news notice failed")
+    return content
+
+
+def night_session(h: Harness, run_id: int, as_of: str) -> dict | None:
+    """The TAIEX futures night session leading into the next trade date (live snapshot, and the exchange report
+    once it is out), logged as a tool call so agents can cite it."""
+    from .tools_core import _sdk
+    sdk = _sdk(type("Ctx", (), {"as_of": as_of}))
+    out = {}
+    for ds in ("tx_night_live", "tx_night", "tx_day"):
+        df = sdk.series(ds, ["TX"])
+        if df.empty:
+            continue
+        day = df.date.max()
+        out[ds] = {"date": str(day), **df[df.date == day].set_index("field").value.round(2).to_dict()}
+    if not out:
+        return None
+    out["note"] = ("tx_night_live = 夜盤進行中的快照（asof_hhmm 為截至時間；change 相對日盤結算 ref；px_HHMM 為整點價；"
+                   "chg_60m 為近 60 分鐘變動）；tx_night = 期交所夜盤日報（05:05 後才有，日期為其後的交易日）；"
+                   "tx_day = 最近一次日盤。")
+    out["evidence_call"] = h.bb.log_tool_call(run_id, None, "code", "get_series", {"dataset": "tx_night_live+tx_night",
+                                              "symbols": ["TX"]}, True, json.dumps(out, ensure_ascii=False, default=str),
+                                              [{"kind": "taifex"}], 0)
+    return out
 
 
 async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | None = None) -> dict:
-    """Sentinel → (major changes) Bull/Bear refresh → Trader decision. An empty decision = no-trade day.
-    overnight=True is Run B: with no major change it writes nothing, so Run A's D-Plan stays the submitted one."""
+    """News digest → Sentinel → Bull/Bear → Trader, every day.
+    Run A reviews every holding and the focus segment's candidates whether or not the Sentinel saw a major change,
+    and the D-Plan always carries the Trader's own reasoning, also on a day without trades.
+    overnight=True is Run B: Bull/Bear only on major changes, the Trader re-checks Run A's plan; with no change
+    nothing is written, so Run A's D-Plan stays the submitted one."""
     run_id = h.start_run("daily", as_of, {"phase": "B" if overnight else "A"})
     started = iso()
     summary: dict = {"run_id": run_id, "phase": "B" if overnight else "A"}
@@ -130,14 +258,20 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
             summary["drift"] = [(i["scope"], i["reason"]) for i in drift]
             log.warning("target portfolio differs from the DataPack: %s", [i["scope"] for i in drift])
         held = [x["ticker"] for x in fixed_port["holdings"]]
-        listed = {r["code"] for r in run_screen(h, run_id, as_of, held)[0] if r["in_list"]}
-        s = await h.run_agent("sentinel", OVERNIGHT_TASK if overnight else "檢查今天的新資料是否對持股或市場方向構成重大變化。",
-                              run_id, context={"holdings": held, **({"run_a": run_a} if overnight else {})})
+        scr, scr_call = run_screen(h, run_id, as_of, held)
+        listed = {r["code"] for r in scr if r["in_list"]}
+        d = h.bb.get_artifact("direction_report", "current")
+        focus = (d["content"] if d else {}).get("focus")
+        digest = await news_digest(h, run_id, as_of, "AM" if overnight else "PM", held, focus)
+        summary["news"] = len(digest["items"]) if digest else "failed"
+        night = night_session(h, run_id, as_of)
+        s = await h.run_agent("sentinel", OVERNIGHT_TASK if overnight else SENTINEL_TASK, run_id,
+                              context={"holdings": held, "news": news_view(digest), "night_session": night,
+                                       **({"run_a": run_a} if overnight else {})})
         if s.status != "ok":
             raise RuntimeError(f"sentinel failed: {s.result}")
         h.bb.put_artifact(run_id, "sentinel", "sentinel_report", as_of[:10] + ("B" if overnight else ""), s.result)
         major = [i for i in s.result["items"] if i["level"] == "major"]
-        d = h.bb.get_artifact("direction_report", "current")
         new_direction = bool(d and d["created_at"] > port["created_at"])
         if not overnight and not new_direction and any(i["scope"] == "market" for i in major):
             # the book is one concentrated bet: a market-level change can't wait for the weekly Director
@@ -151,30 +285,44 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
         if not overnight:   # Run A re-decides trades that never happened; Run B only watches the real book
             major += [i for i in drift if i["scope"] not in {m["scope"] for m in major}]
         summary["major"] = [(i["scope"], i["reason"]) for i in major]
-        if not major and overnight:
-            summary["decision"] = "keep_run_a"
-            h.bb.end_run(run_id, "ok")
-            return summary
-        if not major:
-            summary["decision"] = "no_trade"
-            summary["dplan"] = await make_dplan(h, run_id, as_of, None, (0.0, 0.25), started,
-                                                failure="哨兵判斷無重大變化")
-            h.bb.end_run(run_id, "ok")
-            return summary
 
-        tick = [i["scope"] for i in major if i["scope"] != "market"]
-        items = [(k, f"{k} 出現重大變化，請更新報告。", {"change": next(i for i in major if i["scope"] == k)})
-                 for k in tick]
-        if not overnight and new_direction and focus:   # the names the new bet will buy need current reports
+        change_of = {i["scope"]: i for i in major if i["scope"] != "market"}
+        if overnight:
+            review = sorted(change_of)
+        else:   # every day: all holdings, plus the focus segments' names on the analysis list
             seg = compliance.segments()
-            items += [(k, f"{k} 屬於新的主力押注族群 {focus['segments']}，請更新報告。", {"change": focus})
-                      for k in sorted(listed - set(tick)) if seg.get(k) in focus["segments"]]
-        await asyncio.gather(_fan_out(h, "bull", items, run_id, "bull_report"),
-                             _fan_out(h, "bear", items, run_id, "bear_report"))
-        t = await h.run_agent("trader", (
-            "哨兵回報重大變化（見背景資料）。閱讀更新後的多空報告與相關 thesis，決定是否調整持股；"
-            "不調整就回傳空的 changes 並說明理由。新買進（BUY）只能從分析名單（analysis_list）挑選。"), run_id,
-            context={"major_changes": major, "analysis_list": sorted(listed), "focus": focus}, schema="TradeDecision")
+            in_focus = {k for k in listed if focus and seg.get(k) in focus.get("segments", [])}
+            review = sorted(set(held) | in_focus | set(change_of))
+        row_of = {r["code"]: r for r in scr}
+        review = [k for k in review if k in row_of]
+        sig, sig_call = run_signals(h, run_id, as_of, review) if review else ({}, None)
+        items = []
+        for k in review:
+            r = row_of[k]
+            ctx = {**stock_brief(h, scr, scr_call, r, {**sig.get(k, {}), "evidence_call": sig_call}),
+                   "news": news_view(digest, {k}, r.get("segment"))}
+            if k in change_of:
+                ctx["change"] = change_of[k]
+            why = f"今天出現重大變化：{change_of[k]['reason']}。" if k in change_of else "每日例行檢討。"
+            role = "持股" if k in held else "主力族群候選"
+            items.append((k, f"{why}針對{role} {k} {r.get('name', '')}（{r.get('segment')}）撰寫報告，"
+                             "納入今天的新聞與夜盤。", ctx))
+        bull, bear = await asyncio.gather(
+            _fan_out(h, "bull", [(k, t.replace("撰寫報告", "撰寫看多報告"), c) for k, t, c in items], run_id, "bull_report"),
+            _fan_out(h, "bear", [(k, t.replace("撰寫報告", "撰寫看空報告"), c) for k, t, c in items], run_id, "bear_report"))
+        summary["reviewed"] = len(items)
+
+        def side(res, k):
+            x = res.get(k)
+            return ({"conviction": x.result.get("conviction"), "summary": x.result.get("summary")}
+                    if x and x.status == "ok" else None)
+        bb_digest = [{"ticker": k, "held": k in held, "bull": side(bull, k), "bear": side(bear, k)} for k, _, _ in items]
+        tctx = {"major_changes": major, "analysis_list": sorted(listed), "focus": focus, "news": news_view(digest),
+                "night_session": night, "sentinel": {"summary": s.result.get("summary"),
+                                                     "items": [i for i in s.result["items"] if i["level"] != "none"]},
+                "bull_bear_digest": bb_digest, **({"run_a": run_a} if overnight else {})}
+        t = await h.run_agent("trader", OVERNIGHT_TRADER_TASK if overnight else DAILY_TRADER_TASK, run_id,
+                              context=tctx, schema="TradeDecision")
         if t.status != "ok":
             raise RuntimeError(f"trader failed: {t.result}")
         current = current_weights(port["content"])
@@ -192,24 +340,25 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
             except RuntimeError as e:
                 t = await h.run_agent("trader", (
                     f"你的調整未通過合規檢查：{e}。請修正後重新提交完整的 changes。"), run_id,
-                    context={"major_changes": major, "analysis_list": sorted(listed), "focus": focus,
-                             "previous": t.result}, schema="TradeDecision")
+                    context={**tctx, "previous": t.result}, schema="TradeDecision")
                 if t.status != "ok":
                     raise RuntimeError(f"trader failed on the compliance retry: {t.result}")
         outside = [c.get("ticker") for c in t.result["changes"] if c.get("action") == "BUY" and c.get("ticker") not in listed]
         if outside:
             raise RuntimeError(f"trader bought stocks outside the analysis list: {outside}")
-        h.bb.put_artifact(run_id, "trader", "trade_decision", as_of[:10], t.result)
+        h.bb.put_artifact(run_id, "trader", "trade_decision", as_of[:10] + ("B" if overnight else ""), t.result)
         for u in t.result.get("thesis_updates", []):
             if u.get("ticker") and u.get("thesis"):
                 h.bb.put_artifact(run_id, "trader", "thesis", u["ticker"], u["thesis"])
         summary["decision"] = t.result
+        narr = {"news": digest, "trader_rationale": t.result.get("rationale"), "night_session": night}
         if not t.result["changes"] and overnight:
             summary["decision"] = "keep_run_a"     # Run A's plan already holds everything as is
         elif not t.result["changes"]:
-            summary["dplan"] = await make_dplan(h, run_id, as_of, None, (0.0, 0.25), started,
-                                                failure="交易員判斷維持現有部位")
-            if drift and summary["dplan"]["file"]:   # the Trader accepted the real book: make it the target
+            summary["dplan"] = await make_dplan(h, run_id, as_of, None, (0.0, 0.25), started, narrate=narr)
+            if summary["dplan"]["file"]:
+                # the Trader reviewed the book (and accepted the real one if it drifted): it is the current target,
+                # dated after the direction report it was checked against, so the review isn't re-flagged daily
                 h.bb.put_artifact(run_id, "code", "portfolio", "current", fixed_port)
         else:
             targets = targets_of(t.result)
@@ -217,7 +366,7 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
             weights, cnotes = enforce_compliance(h, run_id, fake, set(held), listed, as_of)
             weights.update({k: 0.0 for k, v in targets.items() if v == 0})
             summary["compliance_notes"] = cnotes
-            summary["dplan"] = await make_dplan(h, run_id, as_of, weights, (0.0, 0.25), started)
+            summary["dplan"] = await make_dplan(h, run_id, as_of, weights, (0.0, 0.25), started, narrate=narr)
             if summary["dplan"]["file"] and not summary["dplan"]["no_trade"]:
                 h.bb.put_artifact(run_id, "trader", "portfolio", "current",
                                   updated_portfolio(fixed_port, weights, t.result))
@@ -472,7 +621,13 @@ NARRATIVE_TASK = """為明天的 D-Plan 撰寫決策說明（DPlanNarrative）�
 2. inferences：每一檔 decisions 與 unchanged 的股票都必須被至少一筆推論涵蓋（tickers 欄位）。相關股票可合併為一筆。
    premise_keys 只能使用 fact_book 裡存在的 key（stk:代號、seg:次產業、mkt:指標），logic 要連結事實與本基金宣告的
    投資理念與選股因子（趨勢篩選、次產業輪動、核心/衛星/防禦/現金），並參考 theses 的持有理由。
-   SELL_ALL / TRIM 要說明為何減碼或讓位；BUY / ADD 要說明為何現在進場。
+   SELL_ALL / TRIM 要說明為何減碼或讓位；BUY / ADD 要說明為何現在進場；unchanged 要說明為何續抱、今天的新資訊為何
+   不足以改變決定。
+3. 消息面與夜盤：fact_book 的 news:N 是今天的新聞摘要（媒體來源），mkt:TX_NIGHT_LIVE 是進行中的台指期夜盤。
+   重要的消息與夜盤走勢要寫進 market_view（basis_keys 引用），影響個股的消息要在該股的推論引用。
+4. cap_trims 列出程式因持股觸及 10%（台積電 25%）上限而自動減碼的股票：推論要說明這是遵守單一持股上限的減碼，
+   不是看法改變。
+5. trader_rationale 是你今天做決定時的理由，說明要與它一致。沒有交易的日子也要寫出完整的推論，不能只寫「維持不變」。
 只能使用 fact_book 的數字；不得引用 fact_book 以外的數據。"""
 
 
@@ -505,8 +660,11 @@ def enforce_compliance(h: Harness, run_id: int, port: dict, held: set[str], list
 
 
 async def make_dplan(h: Harness, run_id: int, as_of: str, targets: dict[str, float] | None,
-                     cash_range: tuple[float, float], started: str, failure: str | None = None) -> dict:
-    """Build, validate and write the D-Plan. targets=None → the no-trade plan (keep everything)."""
+                     cash_range: tuple[float, float], started: str, failure: str | None = None,
+                     narrate: dict | None = None) -> dict:
+    """Build, validate and write the D-Plan. targets=None → the no-trade plan (keep everything).
+    narrate = {news, trader_rationale, night_session}: the Trader writes the reasoning, also for a no-trade plan;
+    without it (a failure) the no-trade plan carries the fixed fallback text."""
     from . import dplan, dplan_build
     from .facts import FactBook
     from .screen import screen as run_screen_df
@@ -518,10 +676,15 @@ async def make_dplan(h: Harness, run_id: int, as_of: str, targets: dict[str, flo
     scr = run_screen_df(sdk, sorted(book.holdings))
     fb = FactBook(sdk)
     fb.market()
+    news_keys = fb.news((narrate or {}).get("news"))
     if targets is None:
         decisions, unchanged = [], sorted(book.holdings)
     else:
         decisions, unchanged = dplan_build.plan_decisions(targets, book)
+    trims = dplan_build.cap_trims(book)
+    if trims:   # a holding the price pushed to its cap is trimmed, even when the Trader changed nothing
+        decisions, unchanged = dplan_build.apply_cap_trims(decisions, unchanged, trims)
+        notes.append(f"trimmed to the cap: {trims}")
     tickers = sorted({d["ticker"] for d in decisions} | set(unchanged))
     from .signals import snapshot as signals_snapshot
     fb.stocks(scr, tickers, signals_snapshot(sdk, tickers) if tickers else None)
@@ -529,13 +692,16 @@ async def make_dplan(h: Harness, run_id: int, as_of: str, targets: dict[str, flo
     fb.segments(scr, sorted({seg_of[t] for t in tickers if t in seg_of}))
 
     narrative = None
-    if targets is not None and tickers:
+    if (targets is not None or narrate or decisions) and tickers:
         theses = {}
         for t in tickers:
             a = h.bb.get_artifact("thesis", t)
             if a:
                 theses[t] = a["content"].get("why_hold")
         ctx = {"trade_date": trade_date, "decisions": decisions, "unchanged": unchanged, "theses": theses,
+               "trader_rationale": (narrate or {}).get("trader_rationale"), "news_keys": news_keys,
+               "cap_trims": {t: f"股價上漲使持股接近或超過 {'25' if t == '2330' else '10'}% 上限，程式自動減碼到 {w:.1%}"
+                             for t, w in trims.items()},
                "fact_book": fb.catalogue()}
         task = NARRATIVE_TASK
         for attempt in range(2):
@@ -553,7 +719,7 @@ async def make_dplan(h: Harness, run_id: int, as_of: str, targets: dict[str, flo
             notes.append(f"narrative attempt {attempt + 1}: missing {missing}, unknown keys {unknown}")
             task = (NARRATIVE_TASK + f"\n\n上一版被退回：未涵蓋 {missing}；不存在的 key {unknown}。請修正後重交完整版本。")
     if narrative is None:
-        if targets is not None:
+        if targets is not None or narrate or trims:
             failure = failure or "決策說明未完成"
         decisions, unchanged = [], sorted(book.holdings)
         narrative = dplan_build.no_trade_narrative(fb, book, failure or "no-trade")
@@ -563,6 +729,11 @@ async def make_dplan(h: Harness, run_id: int, as_of: str, targets: dict[str, flo
     plan, more = dplan_build.assemble(book, fb, narrative, decisions, unchanged, cash_range, meta)
     notes += more
     issues = dplan.validate(plan, book, dplan.filename(book.team_id, book.trade_date))
+    # a passive breach (price moved, nothing bought) is legal for 5 days: it never blocks the plan, which would
+    # leave the day unsubmitted. It only remains when the trim itself failed (the no-trade fallback).
+    passive = [i for i in issues if i.code == "weight_cap_passive"]
+    issues = [i for i in issues if i.code != "weight_cap_passive"]
+    notes += [f"warning: {i}" for i in passive]
     out = None
     if not issues:
         out = str(dplan.write(plan))

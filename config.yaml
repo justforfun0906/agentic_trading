@@ -76,6 +76,8 @@ screen:                     # uptrend screen (harness/screen.py): decides who ge
   ai_segments_exclude: [ballast_financials, ballast_telecom_staples, off_theme]
   defensive_segments: [ballast_financials, ballast_telecom_staples]
   core_exempt: ["2330", "2454", "2317", "2382", "3711"]   # always analysed, uptrend or not
+  include_liquid_ai: true   # contest's last days (2026-11-24): every liquid AI name may be bought, uptrend or not. A
+                            # rebound takes weeks to re-form MA5>MA20>MA50, longer than the days left to 11-27.
 
 licensing:                  # data whose terms are unconfirmed stays out of agent tools (and so out of the LLM API)
   bloomberg_to_llm: false   # set true only after confirming the Bloomberg license allows it
@@ -88,9 +90,9 @@ site:                          # public dashboard on GitHub Pages (harness/funds
   repo: justforfun0906.github.io   # local clone of the Pages repo, relative to the project root
   subdir: fund                 # served at https://justforfun0906.github.io/fund/
   push: true
-  reveal_pending: false        # tomorrow's orders stay private until the session opens
+  reveal_pending: true         # show the pending D-Plan and the book after it (public before the open)
   fund_name: 主動AI供應鏈動能輪動
 
 portal:                        # contest backend automation (harness/portal.py); needs ESUN_EMAIL / ESUN_PASSWORD in .env
   auto_datapack: true          # ops pull-datapack downloads the DataPack, then starts Run A
-  auto_submit: true            # check + submit the D-Plan after Run A / a new Run B version, 00:00 and 07:30 (--final)
+  auto_submit: true            # check + submit the D-Plan after Run A / a new Run B version, 01:00 and 08:15 (--final)

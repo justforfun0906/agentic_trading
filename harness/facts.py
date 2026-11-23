@@ -11,8 +11,9 @@ from statistics import median
 
 import pandas as pd
 
-from .fetch import (FINMIND, TAIFEX_OPT_DL, TAIFEX_OPT_INST_DL, TAIFEX_REPORT, TPEX_ALL, TPEX_MARGIN, TWSE_MARGIN,
+from .fetch import (FINMIND, TAIFEX_MIS_PAGE, TAIFEX_OPT_DL, TAIFEX_OPT_INST_DL, TAIFEX_REPORT, TPEX_ALL, TPEX_MARGIN, TWSE_MARGIN,
                      TPEX_INST, TPEX_PE, TPEX_REV, TWSE_ALL, TWSE_PE, TWSE_REV, TWSE_T86)
+from .news import SOURCE_NAME
 from .sdk import SDK
 
 US_SOURCES = {"^SOX": "費城半導體指數", "^NDX": "那斯達克100", "^GSPC": "S&P 500", "^VIX": "VIX 波動率指數",
@@ -26,6 +27,7 @@ class Source:
     url: str
     name: str
     content_as_of: str
+    published_at: str | None = None
 
 
 @dataclass
@@ -141,7 +143,54 @@ class FactBook:
             self.facts[k] = Fact(k, f"{label}（{day:%m/%d} {'結束' if ds == 'tx_night' else '收盤'}）收 {vals['close']:,.0f}，"
                                     f"漲跌 {vals['change']:+,.0f}（{vals['change_pct']:+.2f}%）", vals, [src], "futures")
             keys.append(k)
+        keys += self.night_live()
         keys += self.sentiment()
+        return keys
+
+    def night_live(self) -> list[str]:
+        """`mkt:TX_NIGHT_LIVE`: the night session still trading (or just ended) before the next trade date, when
+        the exchange's own night report for it is not out yet."""
+        tx = self.sdk.series("tx_night_live", ["TX"])
+        if tx.empty:
+            return []
+        day = tx.date.max()
+        official = self.sdk.series("tx_night", ["TX"])
+        if not official.empty and official.date.max() >= day:
+            return []
+        v = tx[tx.date == day].set_index("field").value
+        if not {"last", "change", "change_pct", "high", "low"} <= set(v.index):
+            return []
+        hhmm = f"{int(v.get('asof_hhmm', 0)):04d}"
+        vals = {f: float(v[f]) for f in ("last", "change", "change_pct", "high", "low", "ref", "chg_60m") if f in v}
+        path = "、".join(f"{k[3:5]}:{k[5:]} {v[k]:,.0f}" for k in sorted((k for k in v.index if k.startswith("px_")),
+                         key=lambda k: (int(k[3:5]) < 15, k)))
+        at = pd.Timestamp(day) - pd.Timedelta(days=1) if hhmm >= "1500" else pd.Timestamp(day)
+        src = self._src("taifex_night_live", authority="taifex", url=TAIFEX_MIS_PAGE,
+                        name="TAIFEX 行情資訊網：台指期近月夜盤（盤中）", content_as_of=_ts(at, f"{hhmm[:2]}:{hhmm[2:]}"))
+        text = (f"台指期近月夜盤（截至 {hhmm[:2]}:{hhmm[2:]}，進行中）{vals['last']:,.0f}，較日盤結算 {vals['change']:+,.0f}"
+                f"（{vals['change_pct']:+.2f}%），夜盤高 {vals['high']:,.0f} 低 {vals['low']:,.0f}"
+                + (f"，近 60 分鐘 {vals['chg_60m']:+,.0f}" if "chg_60m" in vals else "") + (f"；整點：{path}" if path else ""))
+        self.facts["mkt:TX_NIGHT_LIVE"] = Fact("mkt:TX_NIGHT_LIVE", text[:480], vals, [src], "futures")
+        return ["mkt:TX_NIGHT_LIVE"]
+
+    def news(self, digest: dict | None) -> list[str]:
+        """`news:N` for each item of the newsdesk digest: the article(s) as media sources, the verified figures
+        (or the number of articles) as values."""
+        keys = []
+        for i, it in enumerate((digest or {}).get("items") or [], 1):
+            arts = it.get("articles") or []
+            if not arts:
+                continue
+            srcs = []
+            for a in arts[:3]:
+                srcs.append(self._src(f"news:{a['id']}", authority="media", url=a["link"],
+                                      name=f"{SOURCE_NAME}：{a['title']}"[:300], content_as_of=a["published_at"],
+                                      published_at=a["published_at"]))
+            vals = {k: float(v) for k, v in (it.get("figures") or {}).items()} or {"n_articles": float(len(arts))}
+            k = f"news:{i}"
+            self.facts[k] = Fact(k, f"{it['headline']}：{it['summary']}"[:480], vals, srcs, "news",
+                                 tickers=list(it.get("tickers") or []))
+            keys.append(k)
         return keys
 
     def sentiment(self) -> list[str]:

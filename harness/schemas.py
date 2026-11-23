@@ -238,6 +238,32 @@ class SentinelReport(BaseModel):
     data_gaps: list[DataGap] = DATA_GAPS
 
 
+# --- Newsdesk --------------------------------------------------------------------------------------------
+class NewsItem(BaseModel):
+    news_ids: list[int] = Field(min_length=1, max_length=5,
+                                description="ids of the articles (from search_news) this item is based on")
+    headline: str = Field(description="≤40 字, your own words")
+    summary: str = Field(description="≤150 字: what happened, with the key numbers as the articles state them")
+    why_it_matters: str = Field(description="How it bears on our holdings, the focus segments or the market")
+    scope: Literal["market", "segment", "stock"]
+    tickers: list[str] = Field(default_factory=list, description="Universe codes affected (from the 150 list)")
+    segments: list[str] = Field(default_factory=list, description="Segment keys affected")
+    direction: Literal["positive", "negative", "mixed", "unclear"] = Field(
+        description="For the affected names / the market")
+    importance: int = Field(ge=1, le=5, description="5 = can move the market or a holding tomorrow")
+    figures: dict[str, float] = Field(default_factory=dict, description=(
+        "Up to 4 numbers quoted in the articles, as written there, e.g. {'外資賣超_億元': 900.56}. Code checks each "
+        "against the article text and drops numbers that do not appear."))
+    evidence: Evidence = Field(default_factory=list, description="search_news / read_news call ids")
+
+
+class NewsDigest(BaseModel):
+    market_takeaway: str = Field(description="≤200 字: what the news flow since the last digest means for tomorrow")
+    items: list[NewsItem] = Field(max_length=20, description="Most important first")
+    watch_next: list[str] = Field(default_factory=list, description="Pending events or rumours to keep watching")
+    data_gaps: list[DataGap] = DATA_GAPS
+
+
 # --- generic (Quant, Concierge, ad-hoc requests) ---------------------------------------------------------
 class Answer(BaseModel):
     answer: str = Field(description="The answer in prose")
@@ -249,5 +275,5 @@ class Answer(BaseModel):
 SCHEMAS: dict[str, type[BaseModel]] = {
     "DirectionReport": DirectionReport, "StrategyDoc": StrategyDoc, "StockView": StockView, "Portfolio": Portfolio,
     "TradeDecision": TradeDecision, "SentinelReport": SentinelReport, "Answer": Answer,
-    "DPlanNarrative": DPlanNarrative,
+    "DPlanNarrative": DPlanNarrative, "NewsDigest": NewsDigest,
 }

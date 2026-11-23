@@ -1,4 +1,4 @@
-# Agent roster. Prompts: harness/prompts/_shared.md + harness/prompts/<name>.md. Changing this file = new code_version.
+ㄧㄣ# Agent roster. Prompts: harness/prompts/_shared.md + harness/prompts/<name>.md. Changing this file = new code_version.
 # tools/deny: fnmatch patterns over core tool names (agent-built tools are open to all). writes: artifact kinds.
 agents:
   director:
@@ -60,13 +60,27 @@ agents:
     max_steps: 20
     timeout_s: 600
 
+  newsdesk:
+    title: 新聞編輯
+    tier: mid
+    output: NewsDigest
+    role: 每天兩次（Run A 前、開盤前）讀完 Yahoo股市的新聞標題，挑出會影響市場、主力族群或持股的消息，讀原文後寫成摘要給同事。
+    tools: [search_news, read_news, read_artifact, list_artifacts, get_bars, get_series, market_sentiment, search_docs,
+            ask_agent]
+    writes: [news_digest]
+    can_ask: [quant]
+    can_create_tools: false
+    max_steps: 30
+    max_tool_calls: 60
+    timeout_s: 900
+
   concierge:
     title: Discord 管家
     tier: mid
     output: Answer
     role: 不參與投資討論；回答使用者對今日工作的提問，並轉達同事需要的補充資料。
     tools: [portfolio_overview, read_artifact, list_artifacts, list_runs, list_human_requests, get_tool_result,
-            list_tools, get_tool_source, search_docs, ticker_docs]
+            list_tools, get_tool_source, search_docs, ticker_docs, search_news]
     writes: []
     can_ask: []
     can_create_tools: false

@@ -154,14 +154,32 @@ Run 10-24/25 on data through the 10-23 close. Submit after 10-25 19:30 for trade
 ### 6.2 Daily maintenance
 Built: `harness/ops.py` (cron jobs, `python -m harness.ops install-cron`; logs in `data/logs/`).
 The window for trade date T opens at 19:30 on the **calendar** day before T (Monday's opens Sunday), so Run A runs
-Sun–Thu evenings and Run B Mon–Fri mornings. Schedule (Asia/Taipei): fetch 17:30 and 19:10; Run A starts when the
-DataPack arrives in Discord (or 19:35 if it is already there), fallback 21:15 / 23:30 on a book projected from the
-last DataPack plus the D-Plans since (`dplan_build.projected_book`), rerun automatically when the DataPack arrives;
-reminder 20:45; Run B 05:45 (US close + TX night session, higher bar; no major change → Run A's plan stands, a failed
-Run B never replaces it; Run A's file is kept in `out/dplan/versions/`); Director Sun 18:30; bot keepalive every
+Sun–Thu evenings and Run B Mon–Fri mornings. Schedule (Asia/Taipei): fetch 17:30 and 23:15 (the 23:15 one picks up the
+day's margin balances, published ~21:30). Nothing automatic runs Run A before 23:30 (`ops.RUN_A_START`, decided
+2026-11-06 so the 融資餘額 signal is current): the DataPack is downloaded from the backend every 10 min from 23:30 to
+02:50 and Run A starts right after; a DataPack dropped in Discord is saved and picked up at 23:35. Fallback 00:30 /
+02:00 on a book projected from the last DataPack plus the D-Plans since (`dplan_build.projected_book`), rerun
+automatically when the DataPack arrives; reminder 00:15; submit re-check 01:00 and 08:15 (--final); Run B 07:00
+(US close, the full TX night session, the morning news digest; Sentinel + Trader re-check with a higher bar; the
+Trader keeping Run A's plan → nothing is written, a failed Run B never replaces it; Run A's file is kept in `out/dplan/versions/`); Director Sun 18:30; bot keepalive every
 10 min. One file lock serialises every job. Messages for people are `notice` artifacts the bot posts, tagging the
 uploaders when someone has to act. `python -m harness.ops rehearse --as-of …` runs Run A + Run B against a copy of
 the blackboard into `out/rehearsal/`.
+
+**News and night session (2026-11-09).** `harness/news.py` stores every Yahoo股市 RSS headline (7 feeds, each only
+holds its latest 50 items) every 10 min in the blackboard table `news`. Each daily run starts with the `newsdesk`
+agent: it pages through every headline since the last digest (`search_news`), reads the articles that matter
+(`read_news`) and writes a `NewsDigest` (PM before Run A, AM in Run B). Code keeps only items whose article ids exist
+before the as-of, figures that appear in the article text, and tickers on the 150 list; the digest is logged as a tool
+call (citable), stored as artifact `news_digest`, posted to Discord, passed to every agent as context `news`, and its
+items become D-Plan observations `news:N` with media sources. The TX night session in progress comes from TAIFEX MIS
+(`fetch.tx_night_live`: quote + 1-minute bars → dataset `tx_night_live`, refreshed right before Run A and Run B) and
+reaches agents as context `night_session` and the D-Plan as `mkt:TX_NIGHT_LIVE`.
+
+**Every day reasons in full (2026-11-09).** Run A no longer stops when the Sentinel sees nothing major: Bull/Bear
+review every holding plus the focus segments' names on the analysis list, the Trader always decides (with the news,
+night session, Sentinel report and every Bull/Bear summary), and a no-trade D-Plan carries the Trader's own
+market view and inferences (`make_dplan(narrate=…)`).
 - **Run A (~20:00, T-1):**
   1. Fetch prices, flows, news and reports, and load the DataPack. Quant updates the DB and indicators.
   2. **Sentinel** classifies changes for each holding and the watchlist:

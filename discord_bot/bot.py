@@ -387,7 +387,10 @@ class ConciergeBot(discord.Client):
         if saved:
             now = ops.now_tpe()
             td = ops.trade_date_for(now)
-            if dp["trade_date"] == td and ops.in_window(now, td):
+            if dp["trade_date"] == td and ops.in_window(now, td) and not ops.run_a_open(now, td):
+                await message.reply(f"已存檔。交易日 {td} 的 Run A 會在 {ops.run_a_start(td):%H:%M} 自動執行"
+                                    "（等融資餘額公布）。")
+            elif dp["trade_date"] == td and ops.in_window(now, td):
                 ops.spawn("run-a")
                 await message.reply(f"▶️ 已啟動交易日 {td} 的 Run A（約 5–20 分鐘），完成後會在通知頻道發 D-Plan。")
             else:

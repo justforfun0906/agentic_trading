@@ -62,7 +62,12 @@ def validate(dp: dict) -> tuple[list[str], list[str]]:
 def save(dp: dict) -> Path:
     DIR.mkdir(parents=True, exist_ok=True)
     p = DIR / f"DataPack_{dp['team_id']}_{dp['trade_date']}.json"
-    p.write_text(json.dumps(dp, ensure_ascii=False, indent=2))
+    tmp = p.with_suffix(".json.tmp")
+    try:   # write then rename: a failed write (full disk) never leaves an empty or partial DataPack behind
+        tmp.write_text(json.dumps(dp, ensure_ascii=False, indent=2))
+        tmp.replace(p)
+    finally:
+        tmp.unlink(missing_ok=True)
     return p
 
 

@@ -49,12 +49,18 @@ stocks with NT$1B of virtual capital. Prelims run 2026-10-26 → 11-27 (24 tradi
   re-uploaded.
 - LLM: Qwen via a hosted API (`model_provider: "alibaba"`), pinned version, temperature 0. Convert output to
   Traditional Chinese with OpenCC `s2twp`.
-- Infra: this server, with cron jobs from `harness/ops.py` (Run A when the DataPack arrives, fallback 21:15; Run B 05:45).
+- Infra: this server, with cron jobs from `harness/ops.py` (DataPack download + Run A from 23:30, after the margin balances; fallback 00:30; Run B 07:00).
   A Discord bot (`discord_bot/`, run with `.venv-linux`) fronts the Concierge: questions, DataPack in, data
   requests, D-Plan out. Manual upload + 送出. Uploads are data only and restricted (not sent to the LLM) by default.
 - Data requests (decided 2026-11-02): agents write each one as an English prompt for Bloomberg's built-in AI agent;
   `!requests` consolidates the open ones (`bloomberg.agent_prompts`), the team pastes them into Bloomberg and returns
   the answer with `!provide <id,id...> public`. The team no longer looks for documents by hand.
+- Every day reasons in full (decided 2026-11-09): Run A runs Bull/Bear on every holding and the focus segment's
+  candidates and the Trader decides even when the Sentinel sees nothing major; a no-trade D-Plan still carries the
+  Trader's own market view and inferences. The fixed "未能完成完整分析" text is only for failures.
+- News (2026-11-09): `harness/news.py` stores Yahoo股市 RSS headlines every 10 min; the `newsdesk` agent writes a
+  digest before Run A (PM) and in Run B (AM) → artifact `news_digest`, agents' context `news`, D-Plan facts `news:N`
+  (authority media). TX night session in progress: TAIFEX MIS → dataset `tx_night_live`, fact `mkt:TX_NIGHT_LIVE`.
 - Rebound signals: 融資融券 (per stock + market, TWSE/TPEx) and TAIEX options (P/C ratios, ATM IV proxy, OI walls,
   max pain, institutional call/put OI from TAIFEX) → `market_sentiment`, `stock_signals`, facts `mkt:MARGIN`/`mkt:TXO`.
 - Institutional research reports are available → signal A6 (revision-based). Reports are copyrighted: never commit

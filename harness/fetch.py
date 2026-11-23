@@ -425,6 +425,65 @@ def _taifex_tx(day: date, market_code: str) -> dict | None:
             "volume": num(vol) if vol else None, "settle": num("結算價"), "oi": num("*未沖銷契約量")}
 
 
+TAIFEX_MIS = "https://mis.taifex.com.tw/futures/api"
+TAIFEX_MIS_PAGE = "https://mis.taifex.com.tw/futures/AfterHoursSession/EquityIndices/FuturesDomestic/"
+
+
+def _mis(endpoint: str, body: dict) -> dict:
+    r = requests.post(f"{TAIFEX_MIS}/{endpoint}", json=body, headers={**UA, "Content-Type": "application/json"},
+                      timeout=20)
+    r.raise_for_status()
+    js = r.json()
+    if js.get("RtCode") != "0":
+        raise RuntimeError(f"TAIFEX MIS {endpoint}: {js.get('RtMsg')}")
+    return js["RtData"]
+
+
+def night_summary(quote: dict, ticks: list[list[str]]) -> dict:
+    """TX night session so far, from the MIS quote and 1-minute bars [HHMMSS, O, H, L, C, V]:
+    last/open/high/low, change vs the reference (the day session's settlement), the close at each full hour
+    (px_HHMM) and the move over the last 60 minutes."""
+    f = lambda x: float(x) if x not in (None, "") else None
+    last, ref = f(quote.get("CLastPrice")), f(quote.get("CRefPrice"))
+    out = {"last": last, "open": f(quote.get("COpenPrice")), "high": f(quote.get("CHighPrice")),
+           "low": f(quote.get("CLowPrice")), "ref": ref, "volume": f(quote.get("CTotalVolume")),
+           "minutes": float(len(ticks))}
+    if last is not None and ref:
+        out |= {"change": round(last - ref, 2), "change_pct": round((last / ref - 1) * 100, 2)}
+    for t in ticks:
+        if t[0][2:4] == "00":            # the bar ending on the hour
+            out[f"px_{t[0][:4]}"] = f(t[4])
+    if ticks:
+        out["asof_hhmm"] = float(ticks[-1][0][:4])
+        if len(ticks) > 60 and last is not None:
+            out["chg_60m"] = round(last - float(ticks[-61][4]), 2)
+    return out
+
+
+def tx_night_live(mdb: MarketDB, now: datetime | None = None) -> int:
+    """Snapshot of the TX near-month night session in progress (TAIFEX MIS, 15:00–05:00). Dated like tx_night,
+    by the trade date it leads into; each snapshot replaces the last one, knowable from the moment it is taken."""
+    from .dplan_build import next_trade_date
+    now = now or datetime.now(TPE).replace(microsecond=0)
+    if 9 <= now.hour < 15:               # between sessions MIS shows the day session
+        return 0
+    ql = _mis("getQuoteList", {"MarketType": "1", "SymbolType": "F", "KindID": "1", "CID": "TXF", "ExpireMonth": "",
+                               "RowSize": "全部", "PageNo": "", "SortColumn": "", "AscDesc": "A"})["QuoteList"]
+    near = next((q for q in ql if q["SymbolID"].startswith("TXF") and q["SymbolID"].endswith("-M")
+                 and q.get("CLastPrice")), None)
+    if near is None:
+        return 0
+    chart = _mis("getChartData1M", {"SymbolID": near["SymbolID"]})
+    vals = night_summary(chart.get("Quote") or near, chart.get("Ticks") or [])
+    if not vals.get("last"):
+        return 0
+    row = {"symbol": "TX", "date": next_trade_date(now.isoformat()), "avail_at": pd.Timestamp(now.replace(tzinfo=None)),
+           **{k: v for k, v in vals.items() if v is not None}}
+    n = mdb.upsert_series(_series([row], "tx_night_live", "taifex_mis"))
+    mdb.log_fetch("taifex_mis", f"{TAIFEX_MIS}/getChartData1M", n, f"TX night session live {near['SymbolID']}")
+    return n
+
+
 def taifex_tx(mdb: MarketDB, days: int = 1) -> int:
     rows = []
     for d in _trading_days_back(days):
@@ -950,7 +1009,10 @@ def backfill(mdb: MarketDB | None = None):
 def daily(mdb: MarketDB | None = None):
     mdb = mdb or db()
     start = (date.today() - timedelta(days=14)).isoformat()
-    log.info("official rows: %s", official_latest(mdb))
+    try:    # the TWSE endpoint sometimes answers with an HTML page: the other sources still matter
+        log.info("official rows: %s", official_latest(mdb))
+    except Exception as e:
+        log.warning("official closes failed: %s", e)
     log.info("index rows: %s", finmind_daily(mdb, TW_INDICES, start))
     # fills any session the official endpoint no longer serves (it only has the latest one); never overwrites it
     log.info("stock gap-fill rows: %s", finmind_daily(mdb, {u["code"]: u["code"] for u in universe()}, start))
@@ -959,6 +1021,7 @@ def daily(mdb: MarketDB | None = None):
     log.info("splits: %s", yf_splits(mdb))
     for name, fn in (("inst", lambda: inst_flows(mdb, 3)), ("valuation", lambda: valuation_latest(mdb)),
                      ("revenue", lambda: revenue_latest(mdb)), ("TX", lambda: taifex_tx(mdb, 2)),
+                     ("TX night live", lambda: tx_night_live(mdb)),
                      ("TXO", lambda: txo(mdb, 3)), ("margin", lambda: margin(mdb, 3)),
                      ("TMF retail", lambda: tmf_retail(mdb, 5)), ("margin maint", lambda: margin_maint(mdb, 2)),
                      ("ETF holdings", lambda: etf_holdings(mdb))):

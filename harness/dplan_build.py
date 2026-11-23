@@ -74,6 +74,37 @@ def book_from(datapack: dict | None, sdk, trade_date: str, extra_codes: list[str
 
 
 # --- decisions -------------------------------------------------------------------------------------------
+CAP_TRIGGER = 0.002            # a holding within 0.2% of its contest cap (or above it) is trimmed back to the cap − buffer
+
+
+def cap_trims(book: Book) -> dict[str, float]:
+    """Holdings that price moves pushed to (or past) the 25% / 10% cap → the weight to trim them to. Keeping them
+    would leave a passive breach (5 days to fix) and the next fill at VWAP could push them further."""
+    from .compliance import BUFFER, HARD_NAME, HARD_TSMC
+    out = {}
+    for t, sh in book.holdings.items():
+        px = book.prev_close.get(t)
+        if not sh or not px:
+            continue
+        hard = HARD_TSMC if t == "2330" else HARD_NAME
+        if sh * px / book.nav > hard - CAP_TRIGGER:
+            out[t] = round(hard - BUFFER, 4)
+    return out
+
+
+def apply_cap_trims(decisions: list[dict], unchanged: list[str], trims: dict[str, float]) -> tuple[list[dict], list[str]]:
+    """Turn the holdings in `trims` into TRIM decisions (or lower a decision's target to the cap)."""
+    decisions = [dict(d) for d in decisions]
+    for d in decisions:
+        if d["ticker"] in trims and d["target_weight"] > trims[d["ticker"]]:
+            d["target_weight"] = trims[d["ticker"]]
+            if d["action"] in ("BUY", "ADD"):
+                d["action"] = "TRIM"
+    for t in sorted(set(trims) & set(unchanged)):
+        decisions.append({"ticker": t, "action": "TRIM", "target_weight": trims[t]})
+    return sorted(decisions, key=lambda d: d["ticker"]), [t for t in unchanged if t not in trims]
+
+
 def plan_decisions(targets: dict[str, float], book: Book) -> tuple[list[dict], list[str]]:
     """Targets → [{ticker, action, target_weight}] and the held tickers left unchanged."""
     decisions, unchanged = [], []
@@ -117,7 +148,7 @@ def _cite(text: str | None, obs_id: dict[str, str]) -> str | None:
     keys = sorted(obs_id, key=len, reverse=True)
     for k in keys:
         text = text.replace(k, obs_id[k])
-    return re.sub(r"\b(?:stk|chip|seg|mkt):[\w^=.\-]+", "", text).replace("（）", "").replace("()", "")
+    return re.sub(r"\b(?:stk|chip|seg|mkt|news):[\w^=.\-]+", "", text).replace("（）", "").replace("()", "")
 
 
 def assemble(book: Book, fb: FactBook, narrative: dict, decisions: list[dict], unchanged: list[str],
@@ -175,7 +206,8 @@ def assemble(book: Book, fb: FactBook, narrative: dict, decisions: list[dict], u
     plan = {
         "schema_version": "4.3", "doc_type": "D-Plan", "team_id": book.team_id, "trade_date": book.trade_date,
         "sources": [{"source_id": sid, "authority": fb.sources[k].authority, "url": fb.sources[k].url,
-                     "name": fb.sources[k].name, "content_as_of": fb.sources[k].content_as_of}
+                     "name": fb.sources[k].name, "content_as_of": fb.sources[k].content_as_of,
+                     **({"published_at": fb.sources[k].published_at} if fb.sources[k].published_at else {})}
                     for k, sid in src_id.items()],
         "observations": [{"obs_id": oid, "source_ref": [src_id[s] for s in fb.facts[k].sources],
                           "topic": fb.facts[k].topic, "statement": _clip(fb.facts[k].statement, 500),

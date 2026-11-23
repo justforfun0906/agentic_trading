@@ -46,7 +46,7 @@ def snapshot(sdk: SDK, codes: list[str] | None = None) -> pd.DataFrame:
 
 
 def screen(sdk: SDK, holdings: list[str] | None = None) -> pd.DataFrame:
-    """snapshot() plus flags: uptrend, liquid, group, reason ('uptrend' / 'core_exempt' / 'holding' / '')."""
+    """snapshot() plus flags: uptrend, liquid, group, reason ('uptrend' / 'core_exempt' / 'holding' / 'liquid_ai' / '')."""
     cfg = settings()["screen"]
     s = snapshot(sdk)
     enough = s.n_bars.fillna(0) >= cfg["ma_mid"]
@@ -64,6 +64,8 @@ def screen(sdk: SDK, holdings: list[str] | None = None) -> pd.DataFrame:
             return "core_exempt"
         if r.group != "off_theme" and r.uptrend and r.liquid:
             return "uptrend"
+        if cfg.get("include_liquid_ai") and r.group == "ai" and r.liquid:
+            return "liquid_ai"
         return ""
     s["reason"] = s.apply(reason, axis=1)
     s["in_list"] = s.reason != ""

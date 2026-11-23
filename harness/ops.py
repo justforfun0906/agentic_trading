@@ -1,18 +1,23 @@
 """Scheduled operations: data fetches, Run A, Run B, the weekly Director, reminders and the bot keepalive.
 
-    python -m harness.ops fetch                  after-close data (cron, Sun–Fri 17:30 and Sun–Thu 19:10)
-    python -m harness.ops run-a [--force]        Run A for the next trade date: the bot starts it when a DataPack
-                                                 arrives; cron 21:15 / 23:30 runs it anyway (estimated book)
-    python -m harness.ops run-b                  Run B, Mon–Fri 05:45: US close + TX night session, Sentinel re-check
+    python -m harness.ops fetch                  after-close data (cron, Sun–Fri 17:30; Sun–Thu 23:15 for the
+                                                 margin balances, published ~21:30)
+    python -m harness.ops run-a [--force]        Run A for the next trade date, never before 23:30 (RUN_A_START)
+                                                 unless --force: 23:30 after the DataPack download, 23:35 on a
+                                                 DataPack dropped in Discord; cron 00:30 / 02:00 runs it anyway
+                                                 (estimated book)
+    python -m harness.ops run-b                  Run B, Mon–Fri 07:00 (before the open): US close, the full TX night
+                                                 session, the morning news digest; Sentinel + Trader re-check
     python -m harness.ops director               weekly direction refresh (Sun 18:30)
-    python -m harness.ops remind                 Sun–Thu 20:45: nudge when the DataPack has not arrived
-    python -m harness.ops remind-submit          Mon–Fri 00:00: auto-submit if the portal is configured, else tag the
+    python -m harness.ops remind                 Mon–Fri 00:15: nudge when the DataPack has not arrived
+    python -m harness.ops remind-submit          Mon–Fri 01:00: auto-submit if the portal is configured, else tag the
                                                  uploaders to upload the D-Plan and press 送出
-    python -m harness.ops pull-datapack          Sun–Thu 19:30–23:50 every 10 min: download the DataPack from the
+    python -m harness.ops pull-datapack          23:30–02:50 every 10 min: download the DataPack from the
                                                  backend (harness/portal.py), then Run A
     python -m harness.ops portal-check           log in and print today's backend status (read-only)
     python -m harness.ops submit [--final]       check + submit today's D-Plan (also after Run A / a new Run B
-                                                 version); --final (07:30) submits even with red audit items
+                                                 version); --final (08:15) submits even with red audit items
+    python -m harness.ops news-collect           every 10 min: store new Yahoo股市 headlines (harness/news.py)
     python -m harness.ops keepalive              every 10 min: restart the Discord bot if it is not running
     python -m harness.ops site                   publish the public dashboard (every 10 min in session, then after
                                                  the DataPack, Run A and Run B)
@@ -51,16 +56,18 @@ CRON_MARK = "# >>> agentic_trading ops >>>"
 CRON_END = "# <<< agentic_trading ops <<<"
 CRON = """\
 30 17 * * 0-5  {run} fetch
-10 19 * * 0-4  {run} fetch
+15 23 * * 0-4  {run} fetch
 30 18 * * 0    {run} director
-35 19 * * 0-4  {run} run-a --fallback --need-datapack
-45 20 * * 0-4  {run} remind
-0 0 * * 1-5    {run} remind-submit
-*/10 19-23 * * 0-4  {run} pull-datapack
-30 7 * * 1-5   {run} submit --final
-15 21 * * 0-4  {run} run-a --fallback
-30 23 * * 0-4  {run} run-a --fallback
-45 5 * * 1-5   {run} run-b
+30-59/10 23 * * 0-4  {run} pull-datapack
+*/10 0-2 * * 1-5     {run} pull-datapack
+35 23 * * 0-4  {run} run-a --fallback --need-datapack
+15 0 * * 1-5   {run} remind
+30 0 * * 1-5   {run} run-a --fallback
+0 2 * * 1-5    {run} run-a --fallback
+0 1 * * 1-5    {run} remind-submit
+15 8 * * 1-5   {run} submit --final
+0 7 * * 1-5    {run} run-b
+*/10 * * * *   {run} news-collect
 */10 * * * *   {run} keepalive
 */10 9-13 * * 1-5  {run} site
 0 18 * * 1-5   {run} site
@@ -142,10 +149,30 @@ def in_window(now: datetime, trade_date: str) -> bool:
     return a <= now < b
 
 
+RUN_A_START = timedelta(hours=23, minutes=30)   # after the margin balances (融資餘額, ~21:30) and the 23:15 fetch
+
+
+def run_a_start(trade_date: str) -> datetime:
+    """Earliest automatic Run A (and DataPack download) for `trade_date`: 23:30 on the evening the window opens."""
+    return window(trade_date)[0].replace(hour=0, minute=0) + RUN_A_START
+
+
+def run_a_open(now: datetime, trade_date: str) -> bool:
+    return in_window(now, trade_date) and now >= run_a_start(trade_date)
+
+
 def datapack_sha(trade_date: str) -> str | None:
     from . import datapack
     p = datapack.DIR / f"DataPack_{settings()['team_id']}_{trade_date}.json"
-    return hashlib.sha256(p.read_bytes()).hexdigest()[:12] if p.exists() else None
+    if not p.exists():
+        return None
+    raw = p.read_bytes()
+    try:
+        json.loads(raw)
+    except ValueError:   # empty or cut short (e.g. written on a full disk): treat as not received, so it is re-pulled
+        log.warning("DataPack %s is unreadable (%d bytes): ignoring it", p.name, len(raw))
+        return None
+    return hashlib.sha256(raw).hexdigest()[:12]
 
 
 def latest_bar_date() -> str | None:
@@ -188,8 +215,10 @@ def first_day(trade_date: str, dp: dict | None) -> bool:
 def _brief(summary: dict) -> str:
     d = summary.get("dplan") or {}
     if summary.get("decision") == "keep_run_a":
-        return "沒有重大變化，維持 Run A 版本"
+        return "交易員檢查隔夜資料後維持 Run A 版本"
     parts = []
+    if summary.get("news") is not None or summary.get("reviewed"):
+        parts.append(f"新聞摘要 {summary.get('news')} 則；多空研究員檢討 {summary.get('reviewed', 0)} 檔")
     if summary.get("major"):
         parts.append("重大變化：" + "；".join(f"{a}（{b[:40]}）" for a, b in summary["major"][:5]))
     if d:
@@ -221,6 +250,22 @@ def job_fetch(locked: bool = False):
     log.info("market data through %s", latest_bar_date())
 
 
+def refresh_live() -> None:
+    """Right before an agent run: the night session as of now (the run reads it through the market DB)."""
+    from . import fetch, marketdb
+    try:
+        log.info("TX night live rows: %s", fetch.tx_night_live(marketdb.db()))
+    except Exception as e:
+        log.warning("TX night live failed: %s", e)
+    finally:
+        marketdb.close()
+
+
+def job_news_collect():
+    from . import news
+    log.info("news: %s new", news.collect(_bb()))
+
+
 def ensure_fresh(trade_date: str, allow_fetch: bool = True):
     want = prev_trade_date(trade_date)
     have = latest_bar_date()
@@ -246,8 +291,11 @@ def job_run_a(force: bool = False, fallback: bool = False, now: datetime | None 
     if not force and not in_window(now, td):
         log.info("outside the submission window for %s: nothing to do", td)
         return None
+    if not force and now < run_a_start(td):
+        log.info("Run A for %s waits until %s (margin balances)", td, f"{run_a_start(td):%H:%M}")
+        return None
     if need_datapack and not datapack_sha(td):
-        log.info("no DataPack for %s yet: waiting for the upload (or the 21:15 fallback)", td)
+        log.info("no DataPack for %s yet: waiting for the upload (or the 00:30 fallback)", td)
         return None
     with lock():
         rec = ops_record(td).get("run_a")
@@ -257,6 +305,8 @@ def job_run_a(force: bool = False, fallback: bool = False, now: datetime | None 
                 log.info("Run A for %s already done (%s)", td, rec.get("run_id"))
                 return rec
         ensure_fresh(td, fetch)
+        if fetch:
+            refresh_live()
         dp = load_datapack(td)
         wf = "day0" if first_day(td, dp) else "daily"
         notice(f"▶️ Run A 開始：交易日 {td}（{wf}，"
@@ -307,6 +357,10 @@ def job_run_b(now: datetime | None = None, fetch: bool = True) -> dict | None:
                 mdb = db()
                 log.info("US rows: %s", fetch_mod.yf_us_daily(mdb, "5d"))
                 log.info("TX rows: %s", fetch_mod.taifex_tx(mdb, 2))
+                try:
+                    log.info("TX night live rows: %s", fetch_mod.tx_night_live(mdb))
+                except Exception:
+                    log.exception("TX night live failed")
                 try:   # last evening's 融資融券 (published ~21:30, after Run A); optional
                     log.info("margin rows: %s", fetch_mod.margin(mdb, 2))
                 except Exception:
@@ -338,7 +392,7 @@ def job_run_b(now: datetime | None = None, fetch: bool = True) -> dict | None:
         elif summary.get("error") or d.get("restored"):
             notice(f"⚠️ Run B 沒有完成（{_brief(summary)[:200]}），維持 Run A 版本，不用重新上傳。")
         else:
-            notice(f"🌅 Run B：隔夜沒有重大變化，維持 Run A 版本，不用重新上傳。（交易日 {td}）")
+            notice(f"🌅 Run B：交易員檢查隔夜美股、夜盤與開盤前新聞後，維持 Run A 版本，不用重新上傳。（交易日 {td}）")
     if new and auto_submit():
         job_submit(now_tpe())
     return rec
@@ -362,7 +416,7 @@ def job_remind(now: datetime | None = None):
     if not in_window(now, td) or datapack_sha(td):
         return
     notice(f"⏰ 還沒收到交易日 {td} 的 DataPack。請到後台下載後丟進 Discord；"
-           "21:15 前沒收到，會先用推估帳戶跑 Run A，收到後再自動重跑。", mention=True)
+           "00:30 前沒收到，會先用推估帳戶跑 Run A，收到後再自動重跑。", mention=True)
 
 
 def auto_submit() -> bool:
@@ -381,7 +435,7 @@ def job_pull_datapack(now: datetime | None = None) -> bool:
     td = trade_date_for(now)
     if not portal.configured() or not settings().get("portal", {}).get("auto_datapack", True):
         return False
-    if not in_window(now, td):
+    if not run_a_open(now, td):   # download and Run A together, from 23:30
         return False
     if datapack_sha(td) and _settled(json.loads((datapack.DIR / f"DataPack_{settings()['team_id']}_{td}.json").read_text())):
         return False
@@ -412,7 +466,7 @@ def job_pull_datapack(now: datetime | None = None) -> bool:
 def job_submit(now: datetime | None = None, final: bool = False) -> dict | None:
     """Check today's D-Plan with the backend, then submit it (= 送出). Skips a file already received unchanged.
     Red audit items (the day's trades would be voided) block the submission and alert the team, except with
-    final=True (07:30): a missing D-Plan is a sure warning, so then it goes in anyway."""
+    final=True (08:15): a missing D-Plan is a sure warning, so then it goes in anyway."""
     from . import portal
     now = now or now_tpe()
     td = trade_date_for(now)
@@ -437,7 +491,7 @@ def job_submit(now: datetime | None = None, final: bool = False) -> dict | None:
             raise portal.PortalError(f"structure check failed: {(v.get('checks') or v.get('missing'))}"[:300])
         if bad and not final:
             notice(f"🚨 交易日 {td} 的 D-Plan 後台檢核有 {bad} 項未通過（送出的話當日交易會整批作廢），"
-                   "先不自動送出。請開發者檢查；07:30 若仍沒有可用版本，會照樣送出以免漏交。", mention=True)
+                   "先不自動送出。請開發者檢查；08:15 若仍沒有可用版本，會照樣送出以免漏交。", mention=True)
             return record(td, "submit", {"status": "blocked", "sha": sha, "bad": bad, "warn": warn,
                                          "checks": str(v.get("audit") or v)[:800]})["submit"]
         res = p.submit(plan)
@@ -480,7 +534,7 @@ def job_remind_submit(now: datetime | None = None):
     a = ops_record(td).get("run_a") or {}
     notice(f"📮 繳交提醒：請現在把 `{p.name}` 上傳後台並按「送出」（期限 {td} 08:55）。"
            f"內容：{(a.get('summary') or '').splitlines()[0] if a.get('summary') else '見檔案'}。"
-           "漏交會被記警告（累積 3 次取消資格）。05:45 的 Run B 若有新版本會另外通知，沒醒來也沒關係，"
+           "漏交會被記警告（累積 3 次取消資格）。07:00 的 Run B 若有新版本會另外通知，沒醒來也沒關係，"
            "已送出的這一版仍然有效。", mention=True)
 
 
@@ -594,7 +648,7 @@ def rehearse(as_of: str, with_b: bool = True):
     cmds = [["run-a", "--force", "--no-fetch", "--now", t_a.isoformat()]]
     if with_b:
         td = trade_date_for(t_a)
-        cmds.append(["run-b", "--no-fetch", "--now", f"{td}T05:30:00+08:00"])
+        cmds.append(["run-b", "--no-fetch", "--now", f"{td}T07:00:00+08:00"])
     for c in cmds:
         log.info("rehearsal: %s", " ".join(c))
         subprocess.run([str(PY), "-m", "harness.ops", *c], cwd=ROOT, env=env, check=False)
@@ -607,7 +661,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     ap = argparse.ArgumentParser(prog="harness.ops")
-    ap.add_argument("job", choices=["fetch", "run-a", "run-b", "director", "remind", "remind-submit", "pull-datapack", "submit", "portal-check", "keepalive", "status",
+    ap.add_argument("job", choices=["fetch", "run-a", "run-b", "director", "remind", "remind-submit", "pull-datapack", "submit", "portal-check", "keepalive", "status", "news-collect",
                                     "install-cron", "rehearse", "site"])
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--fallback", action="store_true")
@@ -644,6 +698,8 @@ def main():
         print(json.dumps(job_submit(now, final=a.final), ensure_ascii=False, indent=1, default=str))
     elif a.job == "keepalive":
         job_keepalive()
+    elif a.job == "news-collect":
+        job_news_collect()
     elif a.job == "site":
         job_site()
     elif a.job == "status":
