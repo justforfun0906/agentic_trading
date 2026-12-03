@@ -49,9 +49,13 @@ stocks with NT$1B of virtual capital. Prelims run 2026-10-26 → 11-27 (24 tradi
   re-uploaded.
 - LLM: Qwen via a hosted API (`model_provider: "alibaba"`), pinned version, temperature 0. Convert output to
   Traditional Chinese with OpenCC `s2twp`.
-- Infra: this server, with cron jobs from `harness/ops.py` (DataPack download + Run A from 23:30, after the margin balances; fallback 00:30; Run B 07:00).
-  A Discord bot (`discord_bot/`, run with `.venv-linux`) fronts the Concierge: questions, DataPack in, data
-  requests, D-Plan out. Manual upload + 送出. Uploads are data only and restricted (not sent to the LLM) by default.
+- Infra: this server, with cron jobs from `harness/ops.py` (Run A 23:35, after the margin balances; fallbacks 00:30 / 02:00; Run B 07:00).
+- After the contest (decided 2026-12-02): no DataPack, no submission (`portal.enabled: false`). The account is our own
+  book, `harness/ledger.py`: the final contest account (seed `data/book/seed.json`) + every D-Plan since, filled at
+  that day's VWAP (Fugle avgPrice > 60m bars > HLC/3). Prompts are back to normal risk (the end-of-contest
+  offense rules were removed; `backups/strategy-2026-11-24/` holds the prompts from before them). Agent memory and
+  context management: `harness/memory.py` (docs/post_contest_ops.md).
+- A Discord bot (`discord_bot/`, run with `.venv-linux`) fronts the Concierge: questions, data requests, D-Plan out. Uploads are data only and restricted (not sent to the LLM) by default.
 - Data requests (decided 2026-11-02): agents write each one as an English prompt for Bloomberg's built-in AI agent;
   `!requests` consolidates the open ones (`bloomberg.agent_prompts`), the team pastes them into Bloomberg and returns
   the answer with `!provide <id,id...> public`. The team no longer looks for documents by hand.

@@ -18,7 +18,6 @@ TSMC = "2330"
 HARD_TSMC, HARD_NAME = 0.25, 0.10
 BUFFER = 0.005                 # stay this far inside hard caps: fills at VWAP move weights
 CASH_BAND = (0.03, 0.23)       # inside the 0–25% hard band; a one-day rebuild fills at T VWAP, not the T-1 closes
-OFFENSE_CASH_MIN = 0.01        # offense: the contest ends 11-27 and ranks on final NAV, so cash can go this low
 FOCUS_MIN = 0.60               # the focus segments carry at least this much of NAV
 FILLER_CAP = 0.015             # a name outside the focus segments: enough to count towards 20 holdings, no more
 ACTIVE_SHARE_MIN = 0.15
@@ -50,11 +49,6 @@ def active_share(ours: dict[str, float], etf: dict[str, float], top: int = 15) -
     sa, sb = sum(a.values()) or 1, sum(b.values()) or 1
     norm = 0.5 * sum(abs(a.get(k, 0) / sa - b.get(k, 0) / sb) for k in set(a) | set(b))
     return min(raw, norm)
-
-
-def cash_band(focus: dict | None) -> tuple[float, float]:
-    """Allowed cash: down to OFFENSE_CASH_MIN when the Director's bet is offense, else CASH_BAND."""
-    return (OFFENSE_CASH_MIN, CASH_BAND[1]) if focus and focus.get("mode") == "offense" else CASH_BAND
 
 
 def name_cap(t: str, seg: dict[str, str], focus: dict | None, lot: dict[str, float] | None) -> float:
@@ -106,9 +100,8 @@ def check(weights: dict[str, float], *, held: set[str], analysis_list: set[str],
         if lot and w < lot.get(t, 0):
             v.append(Violation("min_lot", f"{t} {w:.2%} is below one lot ({lot[t]:.2%})"))
     cash = 1 - sum(names.values())
-    band = cash_band(focus)
-    if not band[0] <= cash <= band[1]:
-        v.append(Violation("cash", f"cash {cash:.2%} outside {band[0]:.0%}–{band[1]:.0%}"))
+    if not CASH_BAND[0] <= cash <= CASH_BAND[1]:
+        v.append(Violation("cash", f"cash {cash:.2%} outside {CASH_BAND[0]:.0%}–{CASH_BAND[1]:.0%}"))
     by_seg: dict[str, float] = {}
     for t, w in names.items():
         by_seg[seg.get(t, "unknown")] = by_seg.get(seg.get(t, "unknown"), 0) + w
@@ -147,8 +140,7 @@ def repair(weights: dict[str, float], *, held: set[str], analysis_list: set[str]
             notes.append(f"raised {t} {w[t]:.2%} → one lot {lot[t]:.2%}")
             w[t] = lot[t] * 1.02        # the target must survive rounding down to whole lots
     total = sum(w.values())
-    band = cash_band(focus)
-    lo, hi = 1 - band[1], 1 - band[0]
+    lo, hi = 1 - CASH_BAND[1], 1 - CASH_BAND[0]
     if total > hi:
         notes.append(f"scaled invested {total:.2%} → {hi - BUFFER:.2%} (cash floor)")
         w = {t: x * (hi - BUFFER) / total for t, x in w.items()}

@@ -1,4 +1,4 @@
-ㄧㄣ# Agent roster. Prompts: harness/prompts/_shared.md + harness/prompts/<name>.md. Changing this file = new code_version.
+# Agent roster. Prompts: harness/prompts/_shared.md + harness/prompts/<name>.md. Changing this file = new code_version.
 # tools/deny: fnmatch patterns over core tool names (agent-built tools are open to all). writes: artifact kinds.
 agents:
   director:
@@ -80,7 +80,7 @@ agents:
     output: Answer
     role: 不參與投資討論；回答使用者對今日工作的提問，並轉達同事需要的補充資料。
     tools: [portfolio_overview, read_artifact, list_artifacts, list_runs, list_human_requests, get_tool_result,
-            list_tools, get_tool_source, search_docs, ticker_docs, search_news]
+            list_tools, get_tool_source, search_docs, ticker_docs, search_news, recall]
     writes: []
     can_ask: []
     can_create_tools: false

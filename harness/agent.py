@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from pydantic import ValidationError
 
+from . import memory
 from .blackboard import Blackboard
 from .config import ROOT, agent_specs, code_version, iso, settings
 from .llm import LLM, Usage, to_traditional
@@ -23,7 +24,6 @@ from .schemas import SCHEMAS
 
 log = logging.getLogger(__name__)
 PROMPTS = ROOT / "harness" / "prompts"
-CONTEXT_CHARS = 60000      # background JSON handed to an agent (the daily Trader sees news, night session, all reports)
 
 
 @dataclass
@@ -113,10 +113,15 @@ class Harness:
 
         user = f"## 任務\n{task}\n"
         if context:
-            blob = json.dumps(context, ensure_ascii=False, default=str)
-            if len(blob) > CONTEXT_CHARS:
-                log.warning("%s context is %d chars: cut to %d", name, len(blob), CONTEXT_CHARS)
-            user += f"\n## 背景資料\n```json\n{blob[:CONTEXT_CHARS]}\n```\n"
+            # shrunk structurally to the budget (always valid JSON) and the agent is told what was left out
+            blob, omitted = memory.pack_context(context)
+            if omitted:
+                log.warning("%s context over budget: shortened %s", name, omitted[:8])
+            user += f"\n## 背景資料\n```json\n{blob}\n```\n"
+            if omitted:
+                user += ("（背景資料超過長度上限，以下部分已縮短，需要時用工具查詢：" + "；".join(omitted[:20])
+                         + ("…" if len(omitted) > 20 else "") + "）\n")
+        user += memory.brief(self.bb, name, as_of, task, context)
         inbox = self.bb.inbox(name, run_id=run_id)
         if inbox:
             user += "\n## 同事留言\n" + "\n".join(f"- [{m['sender']}] {m['subject']}: {m['body']}" for m in inbox)
@@ -124,6 +129,7 @@ class Harness:
                     {"role": "user", "content": user}]
 
         usage, n_tools, status, result = Usage(), 0, "failed", None
+        calls: dict[str, tuple[int, str]] = {}     # tool_call_id → (blackboard call id, tool), for compaction
         deadline = time.monotonic() + spec.timeout_s
         try:
             ask = [t for t in tool_specs if t["function"]["name"] == "request_human_data"]
@@ -141,6 +147,8 @@ class Harness:
                 else:
                     tools = [finish] if force else tool_specs
                     choice = {"type": "function", "function": {"name": "finish"}} if force else None
+                if memory.compact_history(messages, calls):
+                    log.info("%s#%s: compacted old tool results", name, ar_id)
                 comp = await self.llm.complete(spec.tier, messages, tools, choice)
                 usage.add(comp.usage)
                 messages.append(comp.message)
@@ -151,8 +159,10 @@ class Harness:
                 others = [c for c in comp.tool_calls if c["name"] != "finish"]
                 outs = await asyncio.gather(*(self.registry.call(ctx, c["name"], c["arguments"]) for c in others))
                 n_tools += sum(c["name"] != "request_human_data" for c in others)   # asking is never rationed
-                for c, (_, text, _) in zip(others, outs):
+                for c, (_, text, cid) in zip(others, outs):
                     messages.append({"role": "tool", "tool_call_id": c["id"], "content": text})
+                    if cid:
+                        calls[c["id"]] = (cid, c["name"])
 
                 done = False
                 for c in (c for c in comp.tool_calls if c["name"] == "finish"):

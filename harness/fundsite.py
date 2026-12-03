@@ -4,12 +4,14 @@
   python -m harness.fundsite publish   # build, copy into the Pages repo, commit and push (cron: every 10 min in session)
 
 Live model for trading day T (the latest session that has opened):
-  start book  = the book Run A used for T (DataPack, else the projection), valued at the T-1 closes
+  start book  = our own book for T (harness/ledger.py: the contest's final account + D-Plans filled at VWAP),
+                valued at the T-1 closes
   fills       = T's D-Plan orders at the day's VWAP (Fugle `avgPrice`; the contest fills at the T-day VWAP),
                 with fees and the sell tax
   mark        = shares × last trade (Fugle; TWSE MIS as fallback)
-After the close the day is frozen to `data/fundsite/days/<T>.json`; the next DataPack's account replaces it as the
-official close when it arrives. Read-only: nothing here writes to the market DB or decides anything.
+After the close the day is frozen to `data/fundsite/days/<T>.json`, with the VWAP source of each fill (`fugle`
+when Fugle's avgPrice was captured; the ledger uses it for that day's fills). The contest's official closing NAVs
+(up to its last day) come from the ledger seed. Read-only: nothing here writes to the market DB or decides anything.
 
 Only public data is published (exchange prices and filings, our own book and D-Plans). Vendor data (Bloomberg,
 CMoney) never is: the SDK already filters it unless licensed, and nothing here reads it. Tomorrow's orders stay
@@ -33,7 +35,8 @@ import requests
 from . import compliance
 from .config import ROOT, TPE, env, iso, settings, universe
 from .dashboard import SLEEVES, START_NAV, _dplans, _sdk
-from .dplan_build import FEE, TAX, book_from, is_trading_day, load_datapack, next_trade_date
+from . import ledger
+from .dplan_build import FEE, TAX, book_from, is_trading_day, next_trade_date
 
 log = logging.getLogger(__name__)
 
@@ -143,17 +146,11 @@ def _day_file(day: str) -> Path:
     return STATE / "days" / f"{day}.json"
 
 
-def _official(day: str) -> dict | None:
-    """The account at the close of `day`, from the next trade date's DataPack."""
-    dp = load_datapack(next_trade_date(f"{day}T12:00:00+08:00"))
-    return dp if dp and dp.get("account") and dp.get("as_of_date", day) == day else None
-
-
 def live_book(sdk, T: str, phase: str, q: dict[str, dict]) -> dict:
     """Positions, cash and NAV for session T at the latest quotes (see module doc)."""
     plan = _plan(T)
     orders = {o["ticker"]: o for o in (plan or {}).get("orders") or []}
-    start, notes = book_from(load_datapack(T), sdk, T, list(orders))
+    start, notes = book_from(sdk, T, list(orders))
     frozen = json.loads(_day_file(T).read_text()) if phase != "open" and _day_file(T).exists() else None
     db_close = {}
     if phase != "open":   # the day's own close from the DB, when the evening fetch already has it
@@ -166,9 +163,11 @@ def live_book(sdk, T: str, phase: str, q: dict[str, dict]) -> dict:
         live = qt if qt.get("date") == T else {}
         if frozen and t in frozen["px"]:
             last, vwap = frozen["px"][t]["last"], frozen["px"][t]["vwap"]
+            vsrc = frozen["px"][t].get("vwap_src")
         else:
             last = live.get("last") or db_close.get(t) or prev
             vwap = live.get("vwap") or live.get("last") or db_close.get(t) or prev
+            vsrc = "fugle" if live.get("vwap") else "estimate"
             est |= not live.get("vwap") and t in orders
         q0 = start.holdings.get(t, 0)
         o = orders.get(t)
@@ -183,26 +182,18 @@ def live_book(sdk, T: str, phase: str, q: dict[str, dict]) -> dict:
         q1 = q0 + b - s
         pnl = q0 * (last - prev) + (b - s) * (last - vwap) if prev else 0.0
         rows.append({"ticker": t, "shares0": q0, "shares": q1, "buy": b, "sell": s, "prev": prev, "last": last,
-                     "vwap": vwap if (b or s) else None, "pnl": pnl,
+                     "vwap": vwap if (b or s) else None, "vwap_src": vsrc, "pnl": pnl,
                      "chg": last / prev - 1 if prev else None,
                      "open": live.get("open"), "high": live.get("high"), "low": live.get("low")})
     nav = cash + sum(r["shares"] * r["last"] for r in rows)
-    source = "盤中估算" if phase == "open" else "收盤估算"
-    off = _official(T) if phase != "open" else None
-    if off:   # the contest's own settlement wins: shares, cash and NAV
-        sh = {h["code"]: int(h["shares"]) for h in off.get("holdings") or []}
-        px = {h["code"]: h.get("close_price") for h in off.get("holdings") or []}
-        for r in rows:
-            r["shares"] = sh.get(r["ticker"], 0)
-            r["last"] = px.get(r["ticker"]) or r["last"]
-        cash, nav, source = float(off["account"]["cash"]), float(off["account"]["nav_tradable"]), "官方 DataPack"
+    source = "盤中估算" if phase == "open" else "收盤估算（成交以當日均價）"
     rows = [r for r in rows if r["shares"] > 0 or r["shares0"] > 0]
     for r in rows:
         r["weight"] = r["shares"] * r["last"] / nav
         r["contrib"] = r["pnl"] / start.nav   # share of the day's return, in NAV fraction
     return {"T": T, "plan": plan, "start_nav": start.nav, "start_cash": start.cash, "nav": nav, "cash": cash,
             "fees": fees, "rows": rows, "source": source, "vwap_estimated": est, "notes": notes,
-            "official": bool(off)}
+            "official": False}
 
 
 def freeze(book: dict, taiex: float | None):
@@ -211,12 +202,13 @@ def freeze(book: dict, taiex: float | None):
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps({"date": book["T"], "nav": book["nav"], "cash": book["cash"], "taiex": taiex,
                              "start_nav": book["start_nav"],
-                             "px": {r["ticker"]: {"last": r["last"], "vwap": r["vwap"] or r["last"]}
+                             "px": {r["ticker"]: {"last": r["last"], "vwap": r["vwap"] or r["last"],
+                                                  "vwap_src": r.get("vwap_src") if r["vwap"] else None}
                                     for r in book["rows"]}}, ensure_ascii=False))
 
 
 def history(sdk, T: str, phase: str, nav_now: float, taiex_now: float | None) -> list[dict]:
-    """One point per session close since the prelims (official > frozen > projection), plus the live point."""
+    """One point per session close since the prelims (contest official > frozen > own book), plus the live point."""
     start = str(settings().get("ops", {}).get("prelim_start", "2026-10-26"))
     tx = sdk.bars("TAIEX", "1d", start=(pd.Timestamp(start) - pd.Timedelta(days=12)).strftime("%Y-%m-%d"),
                   adjusted=False).close
@@ -230,14 +222,13 @@ def history(sdk, T: str, phase: str, nav_now: float, taiex_now: float | None) ->
         if is_trading_day(d):
             day = d.isoformat()
             fz = json.loads(_day_file(day).read_text()) if _day_file(day).exists() else {}
-            off = _official(day)
+            off = ledger.official_close_nav(day)
             if off:
-                nav = float(off["account"]["nav_tradable"])
+                nav = off
             elif fz:
                 nav = fz["nav"]
             else:
-                nav = book_from(load_datapack(next_trade_date(f"{day}T12:00:00+08:00")), sdk,
-                                next_trade_date(f"{day}T12:00:00+08:00"), [])[0].nav
+                nav = book_from(sdk, next_trade_date(f"{day}T12:00:00+08:00"), [])[0].nav
             t = float(tx[pd.Timestamp(day)]) if pd.Timestamp(day) in tx.index else fz.get("taiex")
             out.append({"date": day, "nav": nav, "taiex": t})
         d += timedelta(days=1)
@@ -490,13 +481,10 @@ def _after_view(plan: dict | None, now: datetime) -> dict | None:
     if not plan:
         return None
     td = plan["trade_date"]
-    dp = load_datapack(td)
-    if not dp:
-        return None
     orders = plan.get("orders") or []
     sdk = _sdk(iso(now))
     try:
-        book, _ = book_from(dp, sdk, td, sorted({o["ticker"] for o in orders}))
+        book, _ = book_from(sdk, td, sorted({o["ticker"] for o in orders}))
     finally:
         if sdk._con is not None:
             sdk._con.close()
@@ -532,7 +520,7 @@ def snapshot(now: datetime | None = None) -> dict:
     sdk = _sdk(iso(now))
     try:
         plan = _plan(T)
-        start_codes = book_from(load_datapack(T), sdk, T, [])[0].holdings
+        start_codes = book_from(sdk, T, [])[0].holdings
         codes = sorted(set(start_codes) | {o["ticker"] for o in (plan or {}).get("orders") or []})
         q = quotes(codes) if phase == "open" or not _day_file(T).exists() else quotes([])
         book = live_book(sdk, T, phase, q)
@@ -592,8 +580,7 @@ def snapshot(now: datetime | None = None) -> dict:
         {"rule": "Active Share ≥ 15%（各主動 ETF 前 15 大）", "ok": all(a >= 0.15 for a in act.values()) if act else None,
          "value": f"最低 {min(act.values()):.1%}" if act else "無 ETF 持股資料"},
     ]
-    dp = load_datapack(next_trade_date(iso(now)))
-    official = (dp or {}).get("compliance") or {}
+    official = ledger.official_compliance()   # the contest's record, frozen at its end
     start = str(settings().get("ops", {}).get("prelim_start", "2026-10-26"))
     incidents = [i for i in official.get("incidents") or [] if i.get("date", "") >= start and i.get("status") == "fail"]
 

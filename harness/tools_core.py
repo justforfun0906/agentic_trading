@@ -169,7 +169,12 @@ async def read_artifact(ctx: ToolContext, a: ReadArtifactArgs):
     art = ctx.harness.bb.get_artifact(a.kind, a.key, a.version)
     if art is None:
         raise KeyError(f"no artifact {a.kind}/{a.key}")
-    return {k: art[k] for k in ("kind", "key", "version", "agent", "created_at", "content")}
+    out = {k: art[k] for k in ("kind", "key", "version", "agent", "created_at")}
+    try:   # how old the document is relative to this run: old reports must be re-checked, not trusted
+        out["age_days"] = (pd.Timestamp(ctx.as_of[:10]) - pd.Timestamp(art["created_at"][:10])).days
+    except (TypeError, ValueError):
+        pass
+    return {**out, "content": art["content"]}
 
 
 class PortfolioOverviewArgs(BaseModel):
@@ -231,6 +236,63 @@ async def list_artifacts(ctx: ToolContext, a: ListArtifactsArgs):
     return ctx.harness.bb.list_artifacts(a.kind, a.key_prefix, ctx.run_id if a.this_run_only else None)
 
 
+# ======================================= memory ========================================================
+
+class RememberArgs(BaseModel):
+    kind: Literal["lesson", "note"] = Field(description="lesson: a reusable lesson (kept 60 days); note: a short "
+                                            "working note for your next runs (kept 10 days, only you see it)")
+    scope: str = Field("market", description="A ticker (e.g. '2330'), a segment name, or 'market'")
+    text: str = Field(description="One or two sentences, Traditional Chinese. State the condition and the lesson, "
+                                  "not a number to reuse later")
+    evidence: list[int] = Field(default_factory=list, description="[call #N] ids from THIS run that support it "
+                                                                  "(required for a lesson)")
+
+
+@core_tool("remember", "Write a lesson or a working note to the team's long-term memory. It is shown (with its date) "
+           "at the start of later runs. A lesson must cite tool calls of this run; a near-repeat of your own "
+           "earlier memory on the same scope replaces it. At most 3 per run.", RememberArgs)
+async def remember_tool(ctx: ToolContext, a: RememberArgs):
+    from . import memory
+    bb = ctx.harness.bb
+    memory._ensure(bb)
+    n = bb._all("SELECT count(*) AS n FROM memories WHERE run_id IS ? AND agent=? AND kind IN ('lesson','note')",
+                (ctx.run_id, ctx.agent.name))[0]["n"]
+    if n >= memory.cfg()["max_lessons_per_run"]:
+        raise ValueError("memory limit for this run reached: keep only the most important lessons")
+    if a.kind == "lesson":
+        ok = {r["id"] for r in bb._all(
+            f"SELECT id FROM tool_calls WHERE run_id=? AND ok=1 AND id IN ({','.join('?' * len(a.evidence)) or 'NULL'})",
+            (ctx.run_id, *a.evidence))}
+        if not ok:
+            raise ValueError("a lesson needs evidence: cite [call #N] ids of successful tool calls in this run")
+        ev = sorted(ok)
+    else:
+        ev = list(a.evidence)
+    mid = memory.remember(bb, ctx.agent.name, a.kind, a.scope, a.text, ctx.as_of, ctx.run_id, evidence=ev)
+    return {"memory_id": mid, "kind": a.kind, "scope": a.scope}
+
+
+class RecallArgs(BaseModel):
+    scope: str | None = Field(None, description="A ticker, segment or 'market'; omit for all")
+    kind: Literal["decision", "outcome", "lesson", "note"] | None = None
+    query: str | None = Field(None, description="Text to look for")
+    limit: int = Field(20, le=60)
+
+
+@core_tool("recall", "Search the team's long-term memory: past decisions (with their reasons), their outcomes "
+           "(return vs TAIEX 5 sessions later, computed by code), lessons and your own notes. Each item has its date "
+           "and age_days. Memory is past judgment, not today's data: re-check numbers with tools.", RecallArgs)
+async def recall_tool(ctx: ToolContext, a: RecallArgs):
+    from . import memory
+    rows = memory.recall(ctx.harness.bb, ctx.agent.name, ctx.as_of, [a.scope] if a.scope else None,
+                         [a.kind] if a.kind else None, a.query, limit=200)
+    if a.scope:
+        rows = [r for r in rows if r["scope"] == a.scope]
+    return {"n": len(rows), "items": [{k: r[k] for k in ("id", "kind", "scope", "agent", "as_of", "age_days", "text", "meta")}
+                                      for r in rows[:a.limit]],
+            "hit_rate_30d": memory.hit_rate(ctx.harness.bb, 30, ctx.as_of)}
+
+
 # ======================================= data ==========================================================
 
 class UniverseArgs(BaseModel):
@@ -282,7 +344,7 @@ class ScreenArgs(BaseModel):
 
 @core_tool("uptrend_screen", "Deterministic uptrend screen (config `screen:`): MA5 > MA20 > MA50, "
            "20d turnover ≥ 3億; analysis list = uptrend AI + uptrend defensive + core exemptions + holdings, plus every "
-           "liquid AI name when config screen.include_liquid_ai is on (reason=liquid_ai). New buys must come from "
+           "liquid AI name when config screen.include_liquid_ai is on (reason=liquid_ai; off by default). New buys must come from "
            "this list (`in_list`, not `uptrend`). Rows carry the standard indicator snapshot.", ScreenArgs)
 async def uptrend_screen(ctx: ToolContext, a: ScreenArgs):
     from .screen import screen

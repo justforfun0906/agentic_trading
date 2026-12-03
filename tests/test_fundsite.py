@@ -19,7 +19,6 @@ def test_live_book_fills_at_vwap_and_reconciles(monkeypatch):
     plan = {"trade_date": "2026-10-27", "orders": [{"ticker": "A", "side": "SELL", "shares": 1000},
                                                    {"ticker": "B", "side": "BUY", "shares": 2000}]}
     monkeypatch.setattr(fundsite, "_plan", lambda d: plan)
-    monkeypatch.setattr(fundsite, "load_datapack", lambda d: None)
     monkeypatch.setattr(fundsite, "book_from", lambda *a: (start, []))
     q = {"A": {"date": "2026-10-27", "last": 102.0, "vwap": 101.0},
          "B": {"date": "2026-10-27", "last": 51.0, "vwap": 50.0}}

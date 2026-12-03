@@ -25,10 +25,10 @@ LAYERS = (("sources", "source_id", "S"), ("observations", "obs_id", "O"), ("infe
 
 @dataclass
 class Book:
-    """The account the orders are derived from: DataPack settlement + T-1 exchange closes."""
+    """The account the orders are derived from: our own book (harness/ledger.py) + T-1 exchange closes."""
     team_id: str
     trade_date: str
-    nav: float                                   # account.nav_tradable (denominator of every weight)
+    nav: float                                   # cash + shares at the T-1 closes (denominator of every weight)
     cash: float
     holdings: dict[str, int] = field(default_factory=dict)       # code -> sellable shares
     prev_close: dict[str, float] = field(default_factory=dict)   # code -> T-1 exchange close (raw)

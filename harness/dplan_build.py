@@ -6,15 +6,14 @@ runs; a plan with issues is never written as the day's file (the no-trade fallba
 """
 from __future__ import annotations
 
-import json
 from datetime import timedelta
 
 import pandas as pd
 
-from . import datapack as dp_mod
-from .config import ROOT, code_version, iso, settings
+from .config import code_version, iso, settings
 from .dplan import Book, cash_after, derive_orders, posture_of, target_shares, validate
 from .facts import FactBook
+from .ledger import FEE, TAX  # noqa: F401  (re-exported for fundsite)
 
 NO_TRADE_BAND = 0.003          # skip a rebalance smaller than 0.3% of NAV: fees + tax cost more than it fixes
 MAX_REFS = {"premise": 10, "inference": 8, "reason": 5, "basis": 10}
@@ -27,8 +26,7 @@ def is_trading_day(d) -> bool:
 
 
 def next_trade_date(as_of: str) -> str:
-    """The trading day a plan made at `as_of` is for: same day before 08:55, else the next trading day.
-    (The DataPack's trade_date wins when present.)"""
+    """The trading day a plan made at `as_of` is for: same day before 08:55, else the next trading day."""
     ts = pd.Timestamp(as_of)
     d = ts.date() if (ts.hour, ts.minute) < (8, 55) else ts.date() + timedelta(days=1)
     while not is_trading_day(d):
@@ -36,37 +34,24 @@ def next_trade_date(as_of: str) -> str:
     return d.isoformat()
 
 
-def book_from(datapack: dict | None, sdk, trade_date: str, extra_codes: list[str]) -> tuple[Book, list[str]]:
-    """Book from the DataPack (or the starting book if none: NT$1B cash, no holdings) + T-1 closes from the DB."""
-    notes = []
-    team = settings()["team_id"]
-    if datapack and datapack.get("trade_date") == trade_date and datapack.get("account"):
-        acct = datapack["account"]
-        holdings = {h["code"]: int(h["shares"]) for h in datapack.get("holdings") or [] if h.get("shares")}
-        dp_close = {h["code"]: h["close_price"] for h in datapack.get("holdings") or [] if h.get("close_price")}
-        book = Book(datapack["team_id"], trade_date, float(acct["nav_tradable"]), float(acct["cash"]), holdings)
-    elif (proj := projected_book(sdk, trade_date)) is not None:
-        book, note = proj
-        dp_close = {}
-        notes.append(note)
-    else:
-        if datapack and datapack.get("trade_date") != trade_date:
-            notes.append(f"DataPack is for {datapack.get('trade_date')}, not {trade_date}: using the starting book")
-        else:
-            notes.append("no DataPack for this trade date: using the starting book (NT$1,000,000,000 cash, no holdings)")
-        book, dp_close = Book(team, trade_date, 1_000_000_000.0, 1_000_000_000.0, {}), {}
-    codes = sorted(set(book.holdings) | set(extra_codes))
+def book_from(sdk, trade_date: str, extra_codes: list[str]) -> tuple[Book, list[str]]:
+    """Our own book for `trade_date` (harness/ledger.py: seed account + D-Plans filled at each day's VWAP), with
+    the T-1 closes from the DB. NAV = cash + shares at the T-1 closes (the order formula's denominator)."""
+    from . import ledger
+    pos = ledger.position(sdk, trade_date)
+    notes = [pos.note()]
+    codes = sorted(set(pos.holdings) | set(extra_codes))
     raw = sdk.bars_many(codes, "1d", start=(pd.Timestamp(trade_date) - pd.Timedelta(days=12)).strftime("%Y-%m-%d"),
-                        end=(pd.Timestamp(trade_date) - pd.Timedelta(days=1)).strftime("%Y-%m-%d"), adjusted=False)
-    last = raw.sort_values("ts").groupby("symbol").tail(1).set_index("symbol")
-    for t in codes:
-        if t in last.index:
-            book.prev_close[t] = float(last.loc[t, "close"])
-            if t in dp_close and abs(dp_close[t] - book.prev_close[t]) > 1e-6:
-                notes.append(f"{t}: DataPack close {dp_close[t]} ≠ DB close {book.prev_close[t]}; using the DataPack")
-                book.prev_close[t] = float(dp_close[t])
-        elif t in dp_close:
-            book.prev_close[t] = float(dp_close[t])
+                        end=(pd.Timestamp(trade_date) - pd.Timedelta(days=1)).strftime("%Y-%m-%d"), adjusted=False) \
+        if codes else pd.DataFrame()
+    last = raw.sort_values("ts").groupby("symbol").tail(1).set_index("symbol") if not raw.empty else pd.DataFrame()
+    prev = {t: float(last.loc[t, "close"]) for t in codes if not last.empty and t in last.index}
+    missing = [t for t in pos.holdings if t not in prev]
+    if missing:
+        notes.append(f"no T-1 close for held {missing}: valued at 0")
+    nav = pos.cash + sum(sh * prev.get(t, 0.0) for t, sh in pos.holdings.items())
+    book = Book(settings()["team_id"], trade_date, nav, pos.cash, dict(pos.holdings))
+    book.prev_close.update(prev)
     days = sorted({str(pd.Timestamp(x).date()) for x in last.ts}) if not last.empty else []
     if len(days) > 1:
         notes.append(f"T-1 closes come from several dates {days}: some stocks have no bar on the latest day")
@@ -240,63 +225,3 @@ def metadata(h, run_id: int, started: str) -> dict:
             "input_tokens": sum(r["input_tokens"] or 0 for r in rows),
             "output_tokens": sum(r["output_tokens"] or 0 for r in rows),
             "tool_use_count": sum(r["tool_calls"] or 0 for r in rows)}
-
-
-FEE, TAX = 0.001425, 0.003
-
-
-def projected_book(sdk, trade_date: str) -> tuple[Book, str] | None:
-    """No DataPack for `trade_date` yet: start from the latest earlier DataPack and apply every D-Plan written for
-    the days since, as if filled at that day's close (the real fill is the VWAP). NAV is revalued at the last
-    close. With no DataPack yet, start from the starting book (NT$1B cash) on the first prelim day. None when there
-    is nothing to project (then the starting book applies as is)."""
-    team = settings()["team_id"]
-    start = str(settings().get("ops", {}).get("prelim_start", "2026-10-26"))   # earlier D-Plans are dry runs
-    packs = sorted(p for p in dp_mod.DIR.glob(f"DataPack_{team}_*.json")
-                   if start <= p.stem.rsplit("_", 1)[1] < trade_date)
-    dp = json.loads(packs[-1].read_text()) if packs else None
-    if dp and dp.get("account"):
-        hold = {h["code"]: int(h["shares"]) for h in dp.get("holdings") or [] if h.get("shares")}
-        cash, base = float(dp["account"]["cash"]), dp["trade_date"]
-        base_label = f"DataPack {base}"
-    else:   # no DataPack at all yet: the starting account
-        hold, cash, base, base_label = {}, 1_000_000_000.0, start, "the starting book"
-    applied = []
-    for f in sorted((ROOT / settings()["paths"]["dplan_dir"]).glob(f"D-Plan_{team}_*.json")):
-        d = f.stem.rsplit("_", 1)[1]
-        if not (base <= d < trade_date):
-            continue
-        plan = json.loads(f.read_text())
-        px = sdk.bars_many(sorted({o["ticker"] for o in plan.get("orders", [])}), "1d", start=d, end=d, adjusted=False)
-        close = dict(zip(px.symbol, px.close)) if not px.empty else {}
-        for o in plan.get("orders", []):
-            p = close.get(o["ticker"])
-            if p is None:
-                continue
-            q = int(o["shares"])
-            if o["side"] == "BUY":
-                hold[o["ticker"]] = hold.get(o["ticker"], 0) + q
-                cash -= q * p * (1 + FEE)
-            else:
-                hold[o["ticker"]] = hold.get(o["ticker"], 0) - q
-                cash += q * p * (1 - FEE - TAX)
-        applied.append(d)
-    if not applied and base_label == "the starting book":
-        return None
-    hold = {k: v for k, v in hold.items() if v > 0}
-    end = (pd.Timestamp(trade_date) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    raw = sdk.bars_many(sorted(hold), "1d", start=(pd.Timestamp(trade_date) - pd.Timedelta(days=12)).strftime("%Y-%m-%d"),
-                        end=end, adjusted=False) if hold else pd.DataFrame()
-    last = raw.sort_values("ts").groupby("symbol").tail(1).set_index("symbol").close.to_dict() if not raw.empty else {}
-    nav = cash + sum(q * last.get(c, 0.0) for c, q in hold.items())
-    note = (f"no DataPack for {trade_date}: book projected from {base_label} plus the D-Plans for "
-            f"{applied or 'no later day'} (fills assumed at the close); replace with the real DataPack when it arrives")
-    return Book(team, trade_date, nav, cash, hold), note
-
-
-def load_datapack(trade_date: str) -> dict | None:
-    p = dp_mod.DIR / f"DataPack_{settings()['team_id']}_{trade_date}.json"
-    if p.exists():
-        return json.loads(p.read_text())
-    latest = dp_mod.latest()
-    return latest if latest and latest.get("trade_date") == trade_date else None

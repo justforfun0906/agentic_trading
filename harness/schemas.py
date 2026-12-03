@@ -85,6 +85,10 @@ class DirectionReport(BaseModel):
         for name, r in (("core", self.core.weight_range), ("satellite", self.satellite.weight_range),
                         ("defensive", self.defensive.weight_range), ("cash_range", self.cash_range)):
             _check_range(r, name)
+        from .compliance import CASH_BAND
+        if not (CASH_BAND[0] <= self.cash_range[0] and self.cash_range[1] <= CASH_BAND[1]):
+            raise ValueError(f"cash_range must lie within {list(CASH_BAND)} (the fund's normal cash band), "
+                             f"got {self.cash_range}")
         return self
 
 

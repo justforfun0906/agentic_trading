@@ -31,7 +31,7 @@ def test_market_holidays_are_skipped():
 
 
 def test_run_a_waits_for_the_margin_balances():
-    # automatic Run A / DataPack download only from 23:30 on the evening the window opens, through the night
+    # automatic Run A only from 23:30 on the evening the window opens, through the night
     assert ops.run_a_start("2026-11-06").isoformat() == "2026-11-05T23:30:00+08:00"
     assert ops.run_a_start("2026-11-09").isoformat() == "2026-11-08T23:30:00+08:00"   # Monday: Sunday evening
     assert not ops.run_a_open(t("2026-11-05T19:40"), "2026-11-06")
@@ -39,7 +39,6 @@ def test_run_a_waits_for_the_margin_balances():
     assert ops.run_a_open(t("2026-11-05T23:30"), "2026-11-06")
     assert ops.run_a_open(t("2026-11-06T02:00"), "2026-11-06")
     assert ops.job_run_a(now=t("2026-11-05T21:15"), fallback=True) is None
-    assert ops.job_pull_datapack(t("2026-11-05T19:40")) is False
 
 
 def test_prev_trade_date():
@@ -58,31 +57,6 @@ def test_updated_portfolio():
     assert [h["ticker"] for h in out["holdings"]] == ["2330", "2383"]
     assert out["holdings"][0]["thesis"] == {"why_hold": "x"} and out["holdings"][1]["thesis"] == {"why_hold": "y"}
     assert abs(out["cash_target"] - 0.74) < 1e-9 and out["rationale"] == "new"
-
-
-def test_projected_book_from_starting_account(tmp_path, monkeypatch):
-    import json
-
-    import pandas as pd
-
-    from harness import dplan_build
-    cfg = {"team_id": "TEAM_X", "paths": {"dplan_dir": str(tmp_path / "dplan")}, "ops": {"prelim_start": "2026-10-26"}}
-    monkeypatch.setattr(dplan_build, "settings", lambda: cfg)
-    monkeypatch.setattr(dplan_build.dp_mod, "DIR", tmp_path / "dp")
-    (tmp_path / "dplan").mkdir()
-    orders = [{"ticker": "2330", "side": "BUY", "shares": 1000}]
-    (tmp_path / "dplan" / "D-Plan_TEAM_X_2026-10-26.json").write_text(json.dumps({"orders": orders}))
-    (tmp_path / "dplan" / "D-Plan_TEAM_X_2026-10-22.json").write_text(json.dumps({"orders": orders * 5}))  # dry run
-
-    class Sdk:
-        def bars_many(self, codes, tf, start, end, adjusted):
-            return pd.DataFrame({"symbol": codes, "close": [1000.0] * len(codes), "ts": [pd.Timestamp(end)] * len(codes)})
-
-    book, note = dplan_build.projected_book(Sdk(), "2026-10-27")
-    assert book.holdings == {"2330": 1000}
-    assert abs(book.cash - (1e9 - 1e6 * 1.001425)) < 1e-3 and abs(book.nav - (book.cash + 1e6)) < 1e-3
-    assert "starting book" in note and "2026-10-26" in note
-    assert dplan_build.projected_book(Sdk(), "2026-10-26") is None   # first day: nothing to project
 
 
 def test_broadcasts_stay_in_their_run(tmp_path):
@@ -174,39 +148,6 @@ def test_submit_outside_window_does_nothing(monkeypatch, tmp_path):
     ops, sent, recs = _submit_env(monkeypatch, tmp_path)
     assert ops.job_submit(datetime.fromisoformat("2026-11-06T09:00:00+08:00")) is None
     assert FakePortal.calls == []
-
-
-def test_pull_datapack_waits_for_settlement(monkeypatch, tmp_path):
-    from datetime import datetime
-    from harness import datapack, ops, portal
-    unsettled = {"doc_type": "DataPack", "team_id": "T", "trade_date": "2026-11-06", "as_of_date": None,
-                 "missing": ["prev_settlement", "prev_close"], "account": None, "holdings": None}
-
-    class P:
-        def datapack(self):
-            return unsettled
-    monkeypatch.setattr(portal, "configured", lambda: True)
-    monkeypatch.setattr(portal, "Portal", P)
-    monkeypatch.setattr(datapack, "DIR", tmp_path)
-    monkeypatch.setattr(ops, "datapack_sha", lambda td: None)
-    ran = []
-    monkeypatch.setattr(ops, "job_run_a", lambda **k: ran.append(k))
-    assert ops.job_pull_datapack(datetime.fromisoformat("2026-11-05T23:40:00+08:00")) is False
-    assert ran == [] and not list(tmp_path.iterdir())
-
-
-def test_empty_datapack_counts_as_not_received(tmp_path, monkeypatch):
-    """A DataPack saved on a full disk (0 bytes) must not block the re-download or crash Run A (2026-11-19)."""
-    from harness import datapack, ops
-    monkeypatch.setattr(datapack, "DIR", tmp_path)
-    monkeypatch.setattr(ops, "settings", lambda: {"team_id": "TEAM_X"})
-    p = tmp_path / "DataPack_TEAM_X_2026-11-20.json"
-    p.write_text("")
-    assert ops.datapack_sha("2026-11-20") is None
-    p.write_text('{"trade_date": "2026-11-20"')
-    assert ops.datapack_sha("2026-11-20") is None
-    datapack.save({"team_id": "TEAM_X", "trade_date": "2026-11-20"})
-    assert ops.datapack_sha("2026-11-20") and not list(tmp_path.glob("*.tmp"))
 
 
 def test_holdings_pushed_to_the_cap_are_trimmed():

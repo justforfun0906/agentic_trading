@@ -69,9 +69,7 @@ def status_text(h: Harness) -> str:
         lines.append("**市場資料最新K棒** " + "、".join(f"{tf}: {str(v)[:16]}" for tf, v in last))
     except Exception as e:  # the bot must keep working without the market DB
         lines.append(f"市場資料庫：讀取失敗（{type(e).__name__}）")
-    dp = datapack.latest()
-    lines.append(f"**最新 DataPack** trade_date {dp['trade_date']}（部位日 {dp['as_of_date'] or '尚無結算'}）" if dp
-                 else "**最新 DataPack** 尚未上傳")
+    lines.append("**帳本** 自行推估：比賽最後的官方帳戶＋之後每天的 D-Plan，以當日均價成交（比賽已結束，不再使用 DataPack）")
     port = h.bb.get_artifact("portfolio", "current")
     if port:
         hs = port["content"]["holdings"]

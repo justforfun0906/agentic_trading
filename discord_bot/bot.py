@@ -3,7 +3,7 @@
 Run from the repo root with the harness venv:  .venv-linux/bin/python discord_bot/bot.py
 
 - `@bot <question>`, a DM or `!ask <question>`: the Concierge answers from the blackboard (read-only).
-- Attach a DataPack JSON (any message): validated, saved to data/datapacks/, summarised.
+- A DataPack JSON is no longer used (the contest ended): the bot says so and ignores it.
 - `!provide <id[,id...]> [public]` + files or text: returns Bloomberg's answer to agents' data requests (each
   request is an English prompt for Bloomberg's built-in AI agent; stored as data in the doc store).
 - `!upload [public] [tickers...] [note]` + files (or files in a DM / with @bot): broker reports, transcripts,
@@ -31,7 +31,7 @@ import discord
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from harness import bloomberg, concierge, dashboard, datapack, ops  # noqa: E402  (loads .env and discord_bot/.env)
+from harness import bloomberg, concierge, dashboard, ops  # noqa: E402  (loads .env and discord_bot/.env)
 from harness.agent import Harness  # noqa: E402
 from harness.data import docs  # noqa: E402
 from harness.config import universe  # noqa: E402
@@ -51,11 +51,11 @@ STATE_FILE = ROOT / "data" / "discord_state.json"
 UPLOAD_DIR = ROOT / "data" / "uploads"
 REPORT_SUFFIXES = {".pdf", ".docx", ".pptx", ".html", ".htm"}
 DOC_SUFFIXES = REPORT_SUFFIXES | {".xlsx", ".xlsm", ".csv", ".txt", ".md"}
+NO_DATAPACK = "比賽已結束，不再使用 DataPack：帳戶以我們自己的帳本推估（比賽最後的官方帳戶＋之後的 D-Plan，以當日均價成交）。"
 RATING_ZH = {"buy": "買進", "outperform": "優於大盤", "neutral": "中立", "underperform": "劣於大盤", "sell": "賣出"}
 
 HELP = """**Agent 基金經理人 · 管家**
 - `@我 <問題>`、私訊或 `!ask <問題>`：查詢團隊今天的工作（唯讀，不提供投資意見）
-- 直接附上 **DataPack JSON**（也可搭配 `!provide` / `!upload`）：驗證並存檔
 - `!requests`：把待補資料整理成要貼給 **Bloomberg 內建 AI Agent** 的英文 prompt
 - `!provide <編號[,編號...]> [public]` + Bloomberg 的回答（貼文字或附檔）：回覆一個或多個請求　`!dismiss <編號> [原因]` 拿不到就關閉
 - `!upload [public] [代號...] [備註]` + 附檔：主動提供券商報告、逐字稿、預估 Excel（私訊或 @我 附檔也可以）
@@ -65,7 +65,7 @@ HELP = """**Agent 基金經理人 · 管家**
 - `!ops` 排程狀態（下一個交易日、繳交時段、Run A/B 結果）　`!run a|b|director|fetch` 立即執行
 - `!status` 系統狀態　`!summary [run]` 流程摘要
 - `!dashboard` 投資組合儀表板（持股權重、部位配置、淨值 vs 加權指數、規則檢查）
-- `!dplan [日期]` 取得 D-Plan　`!strategy` 策略說明文件 PDF　`!datapack` 最新 DataPack　`!bloomberg` / `!cmoney` 資料範本　`!here` 設為通知頻道　`!reset` 清除對話"""
+- `!dplan [日期]` 取得 D-Plan　`!strategy` 策略說明文件 PDF　`!bloomberg` / `!cmoney` 資料範本　`!here` 設為通知頻道　`!reset` 清除對話"""
 
 
 def load_state() -> dict:
@@ -203,7 +203,9 @@ class ConciergeBot(discord.Client):
                                 (self.state["last_notice_id"],)):
             n = json.loads(r["content"])
             tags = " ".join(f"<@{u}>" for u in sorted(ALLOWED_USERS)) if n.get("mention") else ""
-            await send(ch, (tags + "\n" if tags else "") + n["text"])
+            f = Path(n["file"]) if n.get("file") else None
+            await send(ch, (tags + "\n" if tags else "") + n["text"],
+                       **({"file": discord.File(f)} if f and f.exists() else {}))
             self.state["last_notice_id"] = r["id"]
             save_state(self.state)
         for p in concierge.dplan_files():
@@ -294,9 +296,7 @@ class ConciergeBot(discord.Client):
                 await message.reply("Bloomberg 範本：用裝了 Bloomberg 外掛的 Excel 打開，照「說明」工作表操作，"
                                     "完成後用 `!upload` 傳回來。", file=discord.File(p))
             elif cmd == "!datapack":
-                dp = datapack.latest()
-                await send(message.channel, concierge.datapack_text(dp, *datapack.validate(dp), "saved") if dp
-                           else "尚未上傳 DataPack。", message)
+                await message.reply(NO_DATAPACK)
             elif cmd == "!dismiss":
                 await self.handle_dismiss(message, rest)
             elif cmd == "!ops":
@@ -370,32 +370,7 @@ class ConciergeBot(discord.Client):
         await message.reply(dashboard.text(s), file=discord.File(png))
 
     async def handle_datapack(self, message: discord.Message, att: discord.Attachment):
-        try:
-            dp = json.loads(await att.read())
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            await message.reply(f"❌ `{att.filename}` 不是有效的 JSON：{e}")
-            return
-        errors, warnings = datapack.validate(dp)
-        saved = None
-        if not errors:
-            p = datapack.save(dp)
-            self.h.bb.put_artifact(None, "operator", "datapack", dp["trade_date"],
-                                   {"file": str(p), "summary": datapack.summary(dp),
-                                    "warnings": warnings})
-            saved = p.name
-        await send(message.channel, concierge.datapack_text(dp, errors, warnings, saved), message)
-        if saved:
-            now = ops.now_tpe()
-            td = ops.trade_date_for(now)
-            if dp["trade_date"] == td and ops.in_window(now, td) and not ops.run_a_open(now, td):
-                await message.reply(f"已存檔。交易日 {td} 的 Run A 會在 {ops.run_a_start(td):%H:%M} 自動執行"
-                                    "（等融資餘額公布）。")
-            elif dp["trade_date"] == td and ops.in_window(now, td):
-                ops.spawn("run-a")
-                await message.reply(f"▶️ 已啟動交易日 {td} 的 Run A（約 5–20 分鐘），完成後會在通知頻道發 D-Plan。")
-            else:
-                await message.reply(f"（DataPack 是 {dp['trade_date']} 的；目前的繳交時段是交易日 {td}，"
-                                    "不會自動啟動 Run A。）")
+        await message.reply(f"`{att.filename}`：{NO_DATAPACK}")
 
     async def _store_files(self, message: discord.Message, folder: str | None, *, title: str, tickers: list[str],
                            restricted: bool, fields: dict, note: str = "") -> list[str]:
@@ -466,7 +441,7 @@ class ConciergeBot(discord.Client):
         if not message.attachments and not text:
             if n_dp:
                 for i in ids:
-                    self.h.bb.fulfil_human_request(i, "使用者已上傳 DataPack（帳戶與持股已更新，用 latest DataPack 讀取）。")
+                    self.h.bb.fulfil_human_request(i, "使用者回覆了 DataPack，但比賽已結束，帳戶以自己的帳本為準。")
                 await message.reply(f"請求 {label} 標記為完成。")
             else:
                 await message.reply("請附上檔案，或在指令後面貼上 Bloomberg 的回答。")

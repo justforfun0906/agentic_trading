@@ -1,8 +1,8 @@
 """Portfolio dashboard: a code-computed snapshot of the book (holdings, sleeves, NAV vs TAIEX, rule checks) and a PNG
 rendering of it for Discord (`!dashboard`). Read-only: nothing here writes to the DB or decides anything.
 
-The book is the one Run A would use: the DataPack when there is one for the date, otherwise the projection from the
-last DataPack plus the D-Plans since (fills assumed at the close). Before the first fill it is the starting book, and
+The book is the one Run A would use: our own book (harness/ledger.py: the contest's final account plus the D-Plans
+since, filled at each day's VWAP). Before the first fill it is the starting book, and
 the chart shows the pending D-Plan's target weights instead.
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ from pathlib import Path
 import pandas as pd
 
 from .config import ROOT, iso, path, settings, universe
-from .dplan_build import book_from, is_trading_day, load_datapack, next_trade_date
+from .dplan_build import book_from, is_trading_day, next_trade_date
 
 START_NAV = 1_000_000_000.0
 SLEEVES = {"core": "AI 核心", "satellite": "AI 衛星", "defensive": "防禦", "?": "未分類"}
@@ -42,7 +42,7 @@ def _dplans() -> list[dict]:
 def _book_after_close(sdk, day: str):
     """The book at the close of `day` = the book the next trading day's plan starts from."""
     td = next_trade_date(f"{day}T12:00:00+08:00")
-    return book_from(load_datapack(td), sdk, td, [])
+    return book_from(sdk, td, [])
 
 
 def snapshot(as_of: str | None = None) -> dict:
@@ -104,8 +104,7 @@ def _snapshot(sdk, as_of: str) -> dict:
                f"最大 {max((v for k, v in w.items() if k != '2330'), default=0):.1%}")]
     return {
         "as_of": as_of, "last_close": last_day, "nav": nav, "cash": book.cash,
-        "source": "DataPack" if not notes or not any("projected" in n or "starting book" in n for n in notes)
-                  else "推估（D-Plan 以收盤價成交）",
+        "source": "自行推估（D-Plan 以當日均價成交）",
         "notes": notes,
         "return": nav / START_NAV - 1,
         "taiex_return": curve[-1]["taiex"] / curve[0]["taiex"] - 1 if len(curve) > 1 else None,

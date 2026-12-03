@@ -42,6 +42,13 @@ harness:
     allowed_imports: [math, statistics, datetime, json, re, collections, itertools, functools,
                       typing, dataclasses, decimal, numpy, pandas, pandas_ta_classic]
 
+memory:                     # agent context and long-term memory (harness/memory.py)
+  context_chars: 60000      # background JSON budget per agent run; shrunk structurally, never cut mid-object
+  loop_budget_chars: 150000 # conversation size in a run before old tool results are compacted to stubs
+  keep_recent_tool_results: 6
+  inject_chars: {default: 2500, trader: 5000, director: 5000, sentinel: 3000, newsdesk: 0}
+  max_lessons_per_run: 3
+
 data:
   history_days: 400
   timeframes: ["60m", "1d", "1w"]
@@ -76,8 +83,6 @@ screen:                     # uptrend screen (harness/screen.py): decides who ge
   ai_segments_exclude: [ballast_financials, ballast_telecom_staples, off_theme]
   defensive_segments: [ballast_financials, ballast_telecom_staples]
   core_exempt: ["2330", "2454", "2317", "2382", "3711"]   # always analysed, uptrend or not
-  include_liquid_ai: true   # contest's last days (2026-11-24): every liquid AI name may be bought, uptrend or not. A
-                            # rebound takes weeks to re-form MA5>MA20>MA50, longer than the days left to 11-27.
 
 licensing:                  # data whose terms are unconfirmed stays out of agent tools (and so out of the LLM API)
   bloomberg_to_llm: false   # set true only after confirming the Bloomberg license allows it
@@ -94,5 +99,5 @@ site:                          # public dashboard on GitHub Pages (harness/funds
   fund_name: 主動AI供應鏈動能輪動
 
 portal:                        # contest backend automation (harness/portal.py); needs ESUN_EMAIL / ESUN_PASSWORD in .env
-  auto_datapack: true          # ops pull-datapack downloads the DataPack, then starts Run A
+  enabled: false               # the contest ended 2026-11-27: no DataPack, no submission (book: harness/ledger.py)
   auto_submit: true            # check + submit the D-Plan after Run A / a new Run B version, 01:00 and 08:15 (--final)

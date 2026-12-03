@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
-from .config import env
+from .config import env, settings
 
 FUND = "https://fundaiagent.esun-ai-challenge.tw"
 ARENA = "https://esun-ai-challenge.tw"
@@ -36,6 +36,9 @@ class PortalError(RuntimeError):
 
 
 def configured() -> bool:
+    """Credentials present and config `portal.enabled` (off since the contest ended)."""
+    if not settings().get("portal", {}).get("enabled", True):
+        return False
     return bool(env("ESUN_EMAIL", required=False) and env("ESUN_PASSWORD", required=False))
 
 

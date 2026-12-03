@@ -140,7 +140,8 @@ Run 10-24/25 on data through the 10-23 close. Submit after 10-25 19:30 for trade
    strategy document. A violation goes back to the Trader once; then `repair()` clips/drops/scales (logged), and
    anything still wrong (e.g. holdings count) fails the run.
 6. **D-Plan (code + Trader, `make_dplan` in `workflows.py`)**:
-   - book: DataPack (or the NT$1B starting book) + T-1 raw closes from the DB;
+   - book: our own book (`harness/ledger.py`: the contest's final account + every D-Plan since, filled at that
+     day's VWAP) + T-1 raw closes from the DB;
    - decisions: targets vs holdings → BUY/ADD/TRIM/SELL_ALL, skipping rebalances < 0.3% NAV;
    - sources + observations: the **fact book** (`harness/facts.py`), generated from the DB with keys like
      `mkt:^SOX`, `stk:2330`, `seg:pcb_ccl_substrates`;
@@ -156,10 +157,9 @@ Built: `harness/ops.py` (cron jobs, `python -m harness.ops install-cron`; logs i
 The window for trade date T opens at 19:30 on the **calendar** day before T (Monday's opens Sunday), so Run A runs
 Sun–Thu evenings and Run B Mon–Fri mornings. Schedule (Asia/Taipei): fetch 17:30 and 23:15 (the 23:15 one picks up the
 day's margin balances, published ~21:30). Nothing automatic runs Run A before 23:30 (`ops.RUN_A_START`, decided
-2026-11-06 so the 融資餘額 signal is current): the DataPack is downloaded from the backend every 10 min from 23:30 to
-02:50 and Run A starts right after; a DataPack dropped in Discord is saved and picked up at 23:35. Fallback 00:30 /
-02:00 on a book projected from the last DataPack plus the D-Plans since (`dplan_build.projected_book`), rerun
-automatically when the DataPack arrives; reminder 00:15; submit re-check 01:00 and 08:15 (--final); Run B 07:00
+2026-11-06 so the 融資餘額 signal is current): Run A 23:35, fallbacks 00:30 / 02:00. Since the contest ended
+(2026-12-02) there is no DataPack, no submission and no reminder: the book is `harness/ledger.py` and config
+`portal.enabled: false` turns the backend jobs off. Run B 07:00
 (US close, the full TX night session, the morning news digest; Sentinel + Trader re-check with a higher bar; the
 Trader keeping Run A's plan → nothing is written, a failed Run B never replaces it; Run A's file is kept in `out/dplan/versions/`); Director Sun 18:30; bot keepalive every
 10 min. One file lock serialises every job. Messages for people are `notice` artifacts the bot posts, tagging the
@@ -200,7 +200,11 @@ market view and inferences (`make_dplan(narrate=…)`).
   triggers. If something is major, the Trader runs again and the D-Plan is resubmitted (the last submission counts).
 - **Director:** re-runs weekly (Friday evening) or when Sentinel flags a regime change. A new Direction Report
   prompts a Trader review.
-- **Journal:** each decision and its next-day outcome are stored. The Trader sees the last 5 days.
+- **Memory (2026-12-02, `harness/memory.py`):** every Trader change and Director direction is journaled by code;
+  5 sessions later code scores it against TAIEX (outcome). Agents add lessons (with evidence) and notes with
+  `remember`, read more with `recall`. Each run starts with a 記憶 section (relevant tickers first, dated, no
+  look-ahead). Background context is packed to a budget structurally; long tool loops compact old results to stubs
+  that keep the call id. See docs/post_contest_ops.md.
 
 ## 7. Discord Concierge
 Built: `discord_bot/bot.py` (front end) + `harness/concierge.py` + `harness/datapack.py` + `harness/data/ingest.py`.
@@ -208,15 +212,14 @@ Runs with `.venv-linux` from the repo root; state in `data/discord_state.json`.
 - Questions (`@bot`, DM, `!ask`): one Concierge agent run per question (kind `concierge`), read-only tools
   (`list_runs`, `list_artifacts`/`read_artifact`, `list_human_requests`, tool listings). It refuses requests to
   change holdings or pass on opinions.
-- Commands: `!status`, `!summary [run]`, `!requests`, `!dplan [date]`, `!datapack`, `!here` (notification
+- Commands: `!status`, `!summary [run]`, `!requests`, `!dplan [date]`, `!here` (notification
   channel), `!reset`, `!help`.
 - Pushes, polled every 60 s to the `!here` channel:
   - new `request_human_data` requests (marked `notified`);
   - a Concierge summary of every finished day0/daily run;
   - new `out/dplan/D-Plan_*.json` files, attached, for manual upload + 送出.
 - Inbound (only from `ALLOWED_USER_IDS`; uploads are refused while it is empty):
-  - a DataPack JSON attached to any message is validated against spec v4.3, saved to `data/datapacks/`, and
-    recorded as artifact `datapack/<trade_date>`;
+  - a DataPack JSON is no longer used (contest over): the bot says so and ignores it;
   - `!provide <id> [public]` + files/text answers a data request: stored in the doc store, the request is marked
     `fulfilled`, and the requesting agent gets a message with the doc ids;
   - `!upload [public] [tickers]` + files adds reports/data to the doc store.

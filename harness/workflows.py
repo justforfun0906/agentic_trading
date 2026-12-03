@@ -6,7 +6,7 @@ import json
 import logging
 from datetime import timedelta
 
-from . import compliance
+from . import compliance, memory
 from .agent import AgentResult, Harness
 import yaml
 
@@ -42,6 +42,7 @@ async def day0(h: Harness, as_of: str, tickers: list[str] | None = None) -> dict
         if d.status != "ok":
             raise RuntimeError(f"director failed: {d.result}")
         h.bb.put_artifact(run_id, "director", "direction_report", "current", d.result)
+        memory.journal_direction(h.bb, run_id, as_of, d.result)
         summary["direction"] = {k: d.result[k] for k in ("regime", "stance", "cash_range")}
 
         # 2. uptrend screen (code, 0 tokens): who gets Bull/Bear reports, with each stock's indicator snapshot
@@ -252,11 +253,16 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
         port = h.bb.get_artifact("portfolio", "current")
         if port is None:
             raise RuntimeError("no current portfolio; run day0 first")
-        from . import datapack
-        fixed_port, drift = reconcile(port["content"], datapack.latest())
+        try:   # expire old memories and score decisions that are now 5 sessions old (code, no LLM)
+            from .tools_core import _sdk
+            summary["memory"] = memory.maintain(h.bb, _sdk(type("Ctx", (), {"as_of": as_of})), as_of)
+        except Exception:
+            log.exception("memory maintenance failed")
+        book_w = book_weights(as_of)
+        fixed_port, drift = reconcile(port["content"], book_w)
         if drift:
             summary["drift"] = [(i["scope"], i["reason"]) for i in drift]
-            log.warning("target portfolio differs from the DataPack: %s", [i["scope"] for i in drift])
+            log.warning("target portfolio differs from our book: %s", [i["scope"] for i in drift])
         held = [x["ticker"] for x in fixed_port["holdings"]]
         scr, scr_call = run_screen(h, run_id, as_of, held)
         listed = {r["code"] for r in scr if r["in_list"]}
@@ -325,7 +331,7 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
                               context=tctx, schema="TradeDecision")
         if t.status != "ok":
             raise RuntimeError(f"trader failed: {t.result}")
-        current = current_weights(port["content"])
+        current = current_weights(port["content"], book_w)
 
         def targets_of(decision: dict) -> dict[str, float]:
             targets = dict(current)
@@ -370,6 +376,7 @@ async def daily(h: Harness, as_of: str, overnight: bool = False, run_a: dict | N
             if summary["dplan"]["file"] and not summary["dplan"]["no_trade"]:
                 h.bb.put_artifact(run_id, "trader", "portfolio", "current",
                                   updated_portfolio(fixed_port, weights, t.result))
+                memory.journal_trades(h.bb, run_id, as_of, summary["dplan"]["trade_date"], t.result, weights)
         h.bb.end_run(run_id, "ok" if summary.get("decision") == "keep_run_a" or summary["dplan"]["file"] else "failed")
     except Exception as e:
         log.exception("daily failed")
@@ -405,6 +412,7 @@ async def director_refresh(h: Harness, as_of: str) -> dict:
             d = AgentResult(d.agent_run_id, "failed", {"error": short}, d.usage)
     if d.status == "ok":
         h.bb.put_artifact(run_id, "director", "direction_report", "current", d.result)
+        memory.journal_direction(h.bb, run_id, as_of, d.result)
     h.bb.end_run(run_id, d.status)
     return {"run_id": run_id, "status": d.status,
             **({k: d.result[k] for k in ("regime", "stance", "cash_range")} if d.status == "ok" else {})}
@@ -428,26 +436,36 @@ def updated_portfolio(port: dict, weights: dict[str, float], decision: dict) -> 
             "rationale": decision.get("rationale", port.get("rationale"))}
 
 
-def reconcile(port: dict, dp: dict | None) -> tuple[dict, list[dict]]:
-    """Compare the target portfolio with the DataPack's actual holdings. They differ when a D-Plan was not
-    submitted or its orders were voided: the target already assumes the trade happened. Returns the target
-    portfolio corrected to what is really held (actual weights for names missing from it, unfilled buys dropped)
-    and one major item per mismatched ticker so the Trader decides again."""
-    if not dp or dp.get("holdings") is None:
+def book_weights(as_of: str) -> dict[str, float] | None:
+    """Our own book's weights at the T-1 closes for the trade date of `as_of` (harness/ledger.py)."""
+    from .dplan_build import book_from, next_trade_date
+    from .tools_core import _sdk
+    try:
+        sdk = _sdk(type("Ctx", (), {"as_of": as_of}))
+        book, _ = book_from(sdk, next_trade_date(as_of), [])
+    except Exception:
+        log.exception("own book unavailable")
+        return None
+    return {t: sh * book.prev_close[t] / book.nav for t, sh in book.holdings.items() if t in book.prev_close}
+
+
+def reconcile(port: dict, actual: dict[str, float] | None) -> tuple[dict, list[dict]]:
+    """Compare the target portfolio with our book's holdings ({ticker: weight}). They differ when an order was
+    rounded away (a weight below one lot) or a plan was replaced after the portfolio was saved. Returns the target
+    portfolio corrected to what the book holds and one major item per mismatched ticker so the Trader decides
+    again."""
+    if actual is None:
         return port, []
-    actual = {x["code"]: float(x.get("tradable_weight") or 0) for x in dp["holdings"] if x.get("shares")}
+    actual = {t: w for t, w in actual.items() if w > 0}
     target = {x["ticker"]: x for x in port["holdings"]}
-    outcome = (dp.get("prev_day_orders") or {}).get("outcome")
-    why = f"（前一日委託結果：{outcome}，可能是 D-Plan 未繳交或委託無效）" if outcome else ""
     items = []
     for t in sorted(set(actual) - set(target)):
         items.append({"scope": t, "level": "major", "reason": (
-            f"{t} 仍實際持有（權重 {actual[t]:.2%}），但目標持股已不含它：先前的賣出沒有生效{why}。"
-            "請重新判斷是否賣出。")})
+            f"{t} 仍在帳上（權重 {actual[t]:.2%}），但目標持股已不含它：先前的賣出沒有成交。請重新判斷是否賣出。")})
     for t in sorted(set(target) - set(actual)):
         items.append({"scope": t, "level": "major", "reason": (
-            f"{t} 在目標持股中（目標權重 {float(target[t].get('target_weight') or 0):.2%}），但實際沒有持有："
-            f"先前的買進沒有生效{why}。請重新判斷是否買進。")})
+            f"{t} 在目標持股中（目標權重 {float(target[t].get('target_weight') or 0):.2%}），但帳上沒有："
+            "先前的買進沒有成交（可能不足一張）。請重新判斷是否買進。")})
     if not items:
         return port, []
     holdings = [dict(target[t]) for t in target if t in actual]
@@ -458,12 +476,10 @@ def reconcile(port: dict, dp: dict | None) -> tuple[dict, list[dict]]:
     return fixed, items
 
 
-def current_weights(port: dict) -> dict[str, float]:
-    """Actual weights from the latest DataPack when there is one, else the last target portfolio."""
-    from . import datapack
-    dp = datapack.latest()
-    if dp and dp.get("holdings"):
-        return {x["code"]: x["tradable_weight"] for x in dp["holdings"] if x.get("tradable_weight")}
+def current_weights(port: dict, actual: dict[str, float] | None = None) -> dict[str, float]:
+    """Our book's weights when available, else the last target portfolio."""
+    if actual:
+        return dict(actual)
     return {x["ticker"]: x["target_weight"] for x in port["holdings"]}
 
 
@@ -644,7 +660,7 @@ def enforce_compliance(h: Harness, run_id: int, port: dict, held: set[str], list
     d = h.bb.get_artifact("direction_report", "current")
     focus = (d["content"] if d else {}).get("focus")
     td = dplan_build.next_trade_date(as_of)
-    book, _ = dplan_build.book_from(dplan_build.load_datapack(td), sdk, td, list(weights))
+    book, _ = dplan_build.book_from(sdk, td, list(weights))
     lot = {t: 1000 * book.prev_close[t] / book.nav for t in weights if t in book.prev_close}
     rules = dict(focus=focus, lot=lot)
     v = compliance.check(weights, held=held, analysis_list=listed, etf_top15=tops, **rules)
@@ -671,8 +687,7 @@ async def make_dplan(h: Harness, run_id: int, as_of: str, targets: dict[str, flo
     from .tools_core import _sdk
     sdk = _sdk(type("Ctx", (), {"as_of": as_of}))
     trade_date = dplan_build.next_trade_date(as_of)
-    dpk = dplan_build.load_datapack(trade_date)
-    book, notes = dplan_build.book_from(dpk, sdk, trade_date, list(targets or {}))
+    book, notes = dplan_build.book_from(sdk, trade_date, list(targets or {}))
     scr = run_screen_df(sdk, sorted(book.holdings))
     fb = FactBook(sdk)
     fb.market()
@@ -744,6 +759,6 @@ async def make_dplan(h: Harness, run_id: int, as_of: str, targets: dict[str, flo
         notes.append(f"plan failed validation; saved to {rej}")
     record = {"trade_date": trade_date, "file": out, "issues": [str(i) for i in issues], "notes": notes,
               "n_orders": len(plan["orders"]), "posture": plan["market_view"]["posture"],
-              "datapack": bool(dpk), "no_trade": not decisions, "failure": failure}
+              "no_trade": not decisions, "failure": failure}
     h.bb.put_artifact(run_id, "code", "dplan", trade_date, {**record, "plan": plan})
     return record
